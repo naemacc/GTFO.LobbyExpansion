@@ -83,8 +83,7 @@ public static class CM_PageLoadoutPatch
         for (var i = 0; i < __instance.m_playerInfoHolders.Count; i++)
         {
             // NOTE: For hiding the inactive lobby bars:
-            // - Don't use localScale otherwise the console will spam with look viewing rotation vector is zero AND messes up the UI elements
-            // - Don't set active to false otherwise the lobby bar will not update until it's back on screen again
+            // Avoid localScale (console spam/zero rotation) and deactivating (lobby bar may stop updating).
 
             if (i < minVisibleIndex)
             {
@@ -196,9 +195,7 @@ public static class CM_PageLoadoutPatch
 
         CoolButton.Setup(__instance);
 
-        // You might ask yourself, "Why do we wait here for a frame instead of doing things immediately?"
-        // Well, you see, *IL2CPP moment* :sunglasses:
-        // (Can't instantiate a freshly created prefab, else destroyed things persist and values aren't set properly)
+        // Wait one frame because constructing and activating the prefab here can leave destroyed IL2CPP objects in state.
         CoroutineManager.StartCoroutine(CoroutineHelpers.NextFrame(() =>
         {
             var switcherHolder = new GameObject("LobbySwitcherHolder");

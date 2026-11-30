@@ -12,66 +12,16 @@ using static Player.PlayerBotActionBase.Descriptor;
 namespace GTFO.LobbyExpansion.Compatibility;
 
 /**
- * Zombified Initiative caches each bot's PlayerAgent once in ZombieComp.Initialize()
- * (the "myself" field) and never re-validates it afterward. If that PlayerAgent is
- * ever destroyed out from under the component - e.g. by another mod's player-removal
- * patch throwing partway through (observed with LocaliaCore.Patch_RemovePlayerFromSession
- * / Patch_AddToPlayersInGame throwing IndexOutOfRangeException in a 5+ player lobby) -
- * ZombieComp.Update() dereferences the now-destroyed "myself" every frame forever,
- * flooding the log with:
- *
- *   [Error :Il2CppInterop] Exception in IL2CPP-to-Managed trampoline, not passing it to il2cpp:
- *   System.NullReferenceException: Object reference not set to an instance of an object.
- *      at Zombified_Initiative.ZombieComp.Update()
- *
- * This patch prefixes ZombieComp.Update() to check whether "myself" is still a live
- * Unity object before letting the original method run. If it's been destroyed, the
- * orphaned ZombieComp is destroyed too instead of ticking forever.
- *
- * NOTE: this only guards the symptom. The actual root cause (whatever is corrupting
- * player registration/removal for 5th+ players) lives in whichever mod's SNet_SessionHub /
- * SNet_PlayerSlotManager patch is throwing, and should be fixed there separately.
- *
- * SEPARATE FIX, same file: ZombifiedInitiative v0.9.5 never networks the "sentry mode" bot
- * command (ZombieComp.allowedmove) to the host when issued by a non-host client - every other
- * command ("attack my target", pickup/share permission, clear command queue, pickup/share
- * resource) correctly round-trips through the mod's own ZINetInfo/NetworkAPI protocol via
- * ExecuteBotAction() or an inline `if (!SNet.IsMaster) NetworkAPI.InvokeEvent(...)` check.
- * Sentry mode has neither - it just mutates the local ZombieComp.allowedmove field directly,
- * which only has real effect if you happen to be the host, since ZombieComp's own per-frame
- * Update() (host-only) is what actually enforces sentry mode by repeatedly forcing
- * followaction/travelaction's DescBase.Status to a blocked state while allowedmove is false.
- * Nothing un-blocks that automatically when allowedmove flips back to true - the original
- * code's own DescBase.Status = 0 reset is what does that - so replicating just the flag flip
- * without also replicating that reset would leave a bot's movement stuck even once
- * un-sentried. This is a bug in Zombified Initiative itself (confirmed: not a documented or
- * intentional host-only limitation), unrelated to player count, that happens to matter more
- * here since expanded lobbies have more non-host players relying on bot commands.
- *
- * The fix: snapshot every bot's allowedmove immediately before CommunicationMenu.
- * PlayConfirmSound() runs, diff it against a snapshot taken immediately after. Any bot whose
- * flag changed just had sentry mode toggled locally; if we're not the host, forward that to
- * the host using a ZINetInfo FUNC code ZombifiedInitiative itself doesn't use (0-5 are taken,
- * this uses 6), then postfix ZombieController.ReceiveZINetInfo() so the host applies the same
- * toggle - and, when re-enabling movement, the same status reset - that the original inline
- * code already does for a host-issued command.
- *
- * This assumes ZombieComp.allowedmove/followaction/travelaction and
- * ZombifiedInitiative.BotTable/ZINetInfo keep their current shapes, and that GTFO.API
- * (a hard dependency of ZombifiedInitiative) is loaded somewhere in the AppDomain. The
- * InvokeEvent<T>(string, T, SNet_ChannelType) signature and RegisterEvent<T> semantics were
- * confirmed directly against GTFO.API's own NetworkAPI.cs source rather than inferred from
- * ZombifiedInitiative's call sites alone - in particular, NetworkAPI has three same-named
- * generic InvokeEvent<T> overloads (broadcast / single-target / multi-target), so the lookup
- * below matches the exact (string, T, SNet_ChannelType) parameter shape rather than the first
- * method named InvokeEvent, since GetMethods() enumeration order isn't something to rely on
- * with three same-named candidates. If any of the ZombifiedInitiative-side assumptions break in
- * a future version, this logs an error and sentry mode simply goes back to being host-only
- * again - it does not affect the orphaned-ZombieComp fix above, which is applied separately.
+ * ZombifiedInitiative caches each bot's PlayerAgent in ZombieComp.Initialize(). If the agent is
+ * destroyed or another Update() dependency is missing, its component can flood the log with
+ * NullReferenceExceptions. This patch disables orphaned or failing components and also networks
+ * sentry-mode changes from non-host clients to the host. Sentry changes use ZINetInfo FUNC 6 and
+ * reset movement status when re-enabling movement.
  */
 public class ZombifiedInitiativePatch : IModCompatibilityPatch
 {
     public const string PluginGuid = "com.hirnukuono.zombified_initiative";
+    private const bool VerboseLogging = false;
 
     public static ZombifiedInitiativePatch Instance { get; } = new();
 
@@ -101,6 +51,8 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
 
     public void Apply(Harmony harmony)
     {
+        CompatibilityPatchLog.Register(nameof(ZombifiedInitiativePatch), static () => VerboseLogging);
+
         var pluginInstance = BepInExUtil.GetPluginInstance(PluginGuid);
         var assembly = pluginInstance.GetType().Assembly;
 
@@ -114,7 +66,7 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
         try
         {
             ApplySentryModeNetworkingFix(harmony, assembly);
-            L.Debug($"{nameof(ZombifiedInitiativePatch)}: applied sentry mode networking fix.");
+            CompatibilityPatchLog.Verbose(nameof(ZombifiedInitiativePatch), $"Applied sentry-mode networking compatibility patches.");
         }
         catch (Exception ex)
         {
@@ -129,9 +81,10 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
         // Patched manually since we don't have a reference to the ZombieComp type at compile time.
         var original = AccessTools.Method(_zombieCompType, "Update") ?? throw new MissingMethodException($"Unable to find {nameof(_zombieCompType)}::Update().");
         var prefix = AccessTools.Method(typeof(ZombifiedInitiativePatch), nameof(ZombieComp__Update__Prefix));
-        harmony.Patch(original, prefix: new HarmonyMethod(prefix));
+        var finalizer = AccessTools.Method(typeof(ZombifiedInitiativePatch), nameof(ZombieComp__Update__Finalizer));
+        harmony.Patch(original, prefix: new HarmonyMethod(prefix), finalizer: new HarmonyMethod(finalizer));
 
-        L.Debug($"Applied patches in {nameof(ZombifiedInitiativePatch)}.");
+        CompatibilityPatchLog.Verbose(nameof(ZombifiedInitiativePatch), $"Patched {_zombieCompType?.FullName}::Update() to stop orphaned and failing bot components.");
     }
 
     [HarmonyWrapSafe]
@@ -170,13 +123,28 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
         if (!isDestroyed)
             return true; // myself is still a live PlayerAgent, let the original Update() run
 
-        // The PlayerAgent this bot's ZombieComp was attached to no longer exists (torn down
-        // elsewhere - e.g. another mod's buggy player-removal patch). Destroy the orphaned
-        // component instead of letting it NullReferenceException every frame forever.
-        L.Warning("Destroying orphaned ZombieComp whose PlayerAgent no longer exists.");
-        UnityEngine.Object.Destroy((UnityEngine.Object)__instance);
+        // The PlayerAgent this bot's ZombieComp was attached to no longer exists. Disable the
+        // orphan rather than destroying it: ZombieComp.OnDestroy() dereferences the same agent.
+        L.Warning("Disabling orphaned ZombieComp whose PlayerAgent no longer exists.");
+        DisableZombieComp(__instance);
 
         return false; // skip the original Update()
+    }
+
+    private static Exception? ZombieComp__Update__Finalizer(Exception? __exception, object __instance)
+    {
+        if (__exception is not NullReferenceException)
+            return __exception;
+
+        DisableZombieComp(__instance);
+        L.Warning($"Disabled ZombieComp after a NullReferenceException in Update: {__exception}");
+        return null;
+    }
+
+    private static void DisableZombieComp(object instance)
+    {
+        if (instance is UnityEngine.Behaviour component && component != null)
+            component.enabled = false;
     }
 
     // Patched manually since ZombieComp/ZombifiedInitiative/ZINetInfo aren't referenced at
@@ -239,6 +207,7 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
 
         harmony.Patch(receiveZinetInfo,
             postfix: new HarmonyMethod(AccessTools.Method(typeof(ZombifiedInitiativePatch), nameof(ReceiveZINetInfo_Postfix))));
+        CompatibilityPatchLog.Verbose(nameof(ZombifiedInitiativePatch), $"Installed sentry-mode command forwarding and host-side reception patches.");
     }
 
     private static void RequireMember(object? member, string memberName)
@@ -289,6 +258,7 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
     private static void PlayConfirmSound_Prefix()
     {
         _allowedMoveSnapshot = SnapshotAllowedMove();
+        CompatibilityPatchLog.Verbose(nameof(ZombifiedInitiativePatch), $"Captured sentry-mode state for {_allowedMoveSnapshot.Count} bots before command handling.");
     }
 
     // Diffs allowedmove before/after the original ran. Any bot whose flag changed just had
@@ -313,8 +283,10 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
             if (!botTable.TryGetValue(botName, out var bot))
                 continue;
 
-            var zinetInfo = Instance._zinetInfoCtor!.Invoke([SentryModeFunc, bot.m_playerAgent.PlayerSlotIndex, 0, 0, 0]);
+            var slot = bot.m_playerAgent.PlayerSlotIndex;
+            var zinetInfo = Instance._zinetInfoCtor!.Invoke([SentryModeFunc, slot, 0, 0, 0]);
             Instance._invokeEventMethod!.Invoke(null, ["ZINetInfo", zinetInfo, (SNet_ChannelType)2]);
+            CompatibilityPatchLog.Verbose(nameof(ZombifiedInitiativePatch), $"Forwarded sentry-mode change for bot '{botName}' in player slot {slot} to the host.");
         }
     }
 
@@ -354,6 +326,7 @@ public class ZombifiedInitiativePatch : IModCompatibilityPatch
 
         var newValue = !(bool)Instance._allowedMoveField!.GetValue(zombieComp)!;
         Instance._allowedMoveField.SetValue(zombieComp, newValue);
+        CompatibilityPatchLog.Verbose(nameof(ZombifiedInitiativePatch), $"Set sentry mode for bot in player slot {bot.m_playerAgent.PlayerSlotIndex} to {!newValue}.");
 
         if (!newValue)
             return; // sentry mode just turned ON - nothing further to reset

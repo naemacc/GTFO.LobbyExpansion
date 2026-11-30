@@ -9,6 +9,7 @@ namespace GTFO.LobbyExpansion.Compatibility;
 public class PacksHelperPatch : IModCompatibilityPatch
 {
     public const string PluginGuid = "Localia.PacksHelper";
+    private const bool VerboseLogging = false;
 
     public bool ShouldApply()
     {
@@ -17,6 +18,8 @@ public class PacksHelperPatch : IModCompatibilityPatch
 
     public void Apply(Harmony harmony)
     {
+        CompatibilityPatchLog.Register(nameof(PacksHelperPatch), static () => VerboseLogging);
+
         var pluginInstance = BepInExUtil.GetPluginInstance(PluginGuid);
         var types = pluginInstance.GetType().Assembly.GetTypes();
         var managerType = types.FirstOrDefault(t => t.Name.Equals("PH_Manager", StringComparison.OrdinalIgnoreCase));
@@ -29,6 +32,7 @@ public class PacksHelperPatch : IModCompatibilityPatch
         }
 
         PatchManagerType(managerType);
+        CompatibilityPatchLog.Verbose(nameof(PacksHelperPatch), $"Applied PacksHelper player-array expansion for {PluginConfig.MaxPlayers} slots.");
     }
 
     protected static void PatchManagerType(Type managerType)

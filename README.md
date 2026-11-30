@@ -1,7 +1,7 @@
 # GTFO LobbyExpansion (Fork)
 
 > [!NOTE]
-> The original repository for this mod appears to be abandoned. This fork is a personalized compatibility build for current GTFO community mods; it is not an official continuation or a managed revival of the upstream project.
+> ~~The original repository for this mod appears to be abandoned.~~ This fork is a personalized compatibility build for current GTFO community mods; it is not an official continuation or a managed revival of the upstream project.
 
 ## Branch Information
 
@@ -45,6 +45,8 @@ LobbyExpansion expands the lobby and in-game player support beyond the vanilla f
 | ExtraObjectiveSetup / ECPC | Includes the salvaged ECPC T-scan coroutine guard for the `ECC_CompatibilityPatch`. |
 
 Compatibility patches are optional and activate only when the matching plugin GUID is loaded. Missing or incompatible optional mods do not prevent the core LobbyExpansion patches from loading.
+
+Detailed compatibility-patch diagnostics are disabled by default. Each compatibility patch has its own `VerboseLogging` switch in its corresponding file under `GTFO.LobbyExpansion/Compatibility`; enable only the patches you want to inspect.
 
 ## Configuration
 

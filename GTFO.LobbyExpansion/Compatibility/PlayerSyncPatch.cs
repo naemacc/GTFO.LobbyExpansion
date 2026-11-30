@@ -5,31 +5,14 @@ using SNetwork;
 namespace GTFO.LobbyExpansion.Compatibility;
 
 /**
- * PlayerSync's StaminaSync.HandlePacket() does not guard against a null sender:
- *
- *   private static void HandlePacket(byte[] data, SNet_Player? sender)
- *   {
- *       StaminaInfo value = StaminaInfo.Deserialize(data);
- *       StaminaInfos[sender.Lookup] = value;   // <- NRE if sender is null
- *   }
- *
- * The sender comes from PlayerSync.Network.Net.OnReceive() via
- * NetHelper.GetPlayerByID(messagerID), which returns null whenever the sending
- * player can't currently be found in SNet.LobbyPlayers - most commonly when a
- * stamina packet is already in flight for a player who is mid-leave/rejoin.
- * AmmoSync.HandlePacket() already null-checks its sender the same way; this
- * patch makes StaminaSync do the same via a Harmony prefix, since we don't
- * have a compile-time reference to PlayerSync's internal StaminaSync type.
- *
- * Observed as, roughly:
- *   [Error :Il2CppInterop] During invoking native->managed trampoline
- *   Exception: System.NullReferenceException: Object reference not set to an instance of an object.
- *      at PlayerSync.Sync.Stamina.StaminaSync.HandlePacket(Byte[] data, SNet_Player sender)
- *      at PlayerSync.Network.Net.OnReceive(Il2CppStructArray`1 bytes, UInt32 size, UInt64 messagerID)
+ * PlayerSync.StaminaSync.HandlePacket() dereferences sender.Lookup without a null check. The sender
+ * may be absent when a stamina packet arrives during leave/rejoin. This patch applies AmmoSync's
+ * null-check pattern through reflection, since StaminaSync has no compile-time reference.
  */
 public class PlayerSyncPatch : IModCompatibilityPatch
 {
     public const string PluginGuid = "io.takina.gtfo.PlayerSync";
+    private const bool VerboseLogging = false;
 
     public static PlayerSyncPatch Instance { get; } = new();
 
@@ -42,6 +25,8 @@ public class PlayerSyncPatch : IModCompatibilityPatch
 
     public void Apply(Harmony harmony)
     {
+        CompatibilityPatchLog.Register(nameof(PlayerSyncPatch), static () => VerboseLogging);
+
         try
         {
             var pluginInstance = BepInExUtil.GetPluginInstance(PluginGuid);
@@ -56,7 +41,7 @@ public class PlayerSyncPatch : IModCompatibilityPatch
             var prefix = AccessTools.Method(typeof(PlayerSyncPatch), nameof(StaminaSync__HandlePacket__Prefix));
             harmony.Patch(original, prefix: new HarmonyMethod(prefix));
 
-            L.Debug($"Applied patches in {nameof(PlayerSyncPatch)}.");
+            CompatibilityPatchLog.Verbose(nameof(PlayerSyncPatch), $"Patched {staminaSyncType.FullName}::HandlePacket(byte[], SNet_Player) to ignore unresolved senders safely.");
         }
         catch (Exception ex)
         {

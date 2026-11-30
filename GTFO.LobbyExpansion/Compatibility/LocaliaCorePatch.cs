@@ -10,36 +10,14 @@ using System.Security.Cryptography;
 namespace GTFO.LobbyExpansion.Compatibility;
 
 /**
- * LocaliaCore.Network_Manager stores all per-player networking state (slot lookups, mod-list
- * sync, heartbeat/ping tracking) in static arrays hardcoded to length 4:
- *
- *   public static ulong[] slot_lookup = new ulong[4];
- *   public static SNet_Player[] slot_SNet = new SNet_Player[4];
- *   ... (13 more, all `new X[4]`)
- *
- * indexed throughout by `player.PlayerSlotIndex()`. In a 5+ player lobby this throws
- * IndexOutOfRangeException from Patch_AddToPlayersInGame, Patch_RemoveFromPlayersInGame,
- * Patch_RemovePlayerFromSession, and Patch_IncomingMapInteraction - and, worse, can leave
- * SNet_Player <-> slot-index bookkeeping in other mods (e.g. ChatterReborn's CharacterID-indexed
- * dialogue arrays) reading/writing the wrong slot, since those all ultimately depend on the same
- * underlying player-slot assignment machinery this corrupts.
- *
- * On top of the array sizes, a handful of methods have their own hardcoded `4` loop bound /
- * range check, which would silently continue to ignore players 5+ even once the arrays above
- * are big enough to not crash:
- *   - LocaliaCore_Moniter.FixedUpdate() loops slots 0..3 to track ping/heartbeat/mod-list state.
- *   - Network_Manager.outLobbyClear() loops slots 0..3 to reset state between lobbies (if left
- *     unfixed, slots 4+ would carry stale data across lobby transitions).
- *   - API.is_Valid_Human / API.has_got_modlist bound-check `slot < 4`.
- *   - API.has_Everyone_Install_Plugin loops slots 0..3.
- * These aren't crash bugs on their own, but API.has_Everyone_Install_Core /
- * has_Everyone_Got_Modlist (and anything another mod builds on top of LocaliaCore's public API)
- * would be silently wrong for lobbies bigger than 4, so they're fixed here too rather than left
- * as a "doesn't crash, good enough" gap.
+ * LocaliaCore stores per-player networking state in static arrays and loop bounds sized to four
+ * players. This patch expands them to MaxPlayers and updates related slot bounds, preventing
+ * IndexOutOfRangeException and ensuring APIs such as mod-list status remain correct in larger lobbies.
  */
 public class LocaliaCorePatch : IModCompatibilityPatch
 {
     public const string PluginGuid = "Localia.LocaliaCore";
+    private const bool VerboseLogging = false;
 
     public static LocaliaCorePatch Instance { get; } = new();
 
@@ -106,6 +84,8 @@ public class LocaliaCorePatch : IModCompatibilityPatch
 
     public void Apply(Harmony harmony)
     {
+        CompatibilityPatchLog.Register(nameof(LocaliaCorePatch), static () => VerboseLogging);
+
         var pluginInstance = BepInExUtil.GetPluginInstance(PluginGuid);
         var assembly = pluginInstance.GetType().Assembly;
 
@@ -187,7 +167,7 @@ public class LocaliaCorePatch : IModCompatibilityPatch
         for (var i = 4; i < PluginConfig.MaxPlayers; i++)
             _clearSlotMethod!.Invoke(null, [i]);
 
-        L.Debug($"{nameof(LocaliaCorePatch)}: expanded {ArrayFieldNames.Length} Network_Manager arrays to {PluginConfig.MaxPlayers}.");
+        CompatibilityPatchLog.Verbose(nameof(LocaliaCorePatch), $"Expanded {ArrayFieldNames.Length} Network_Manager arrays to {PluginConfig.MaxPlayers} slots and initialized added slots.");
     }
 
     private void ApplyPatches(Harmony harmony)
@@ -202,8 +182,9 @@ public class LocaliaCorePatch : IModCompatibilityPatch
         var removePlayerPrefix = AccessTools.Method(removePlayerPatch, "Prefix")
             ?? throw new MissingMethodException($"Unable to find {removePlayerPatch.FullName}::Prefix().");
         harmony.Patch(removePlayerPrefix, transpiler: new HarmonyMethod(AccessTools.Method(typeof(LocaliaCorePatch), nameof(SafeSlotLookup_Transpiler))));
+        CompatibilityPatchLog.Verbose(nameof(LocaliaCorePatch), $"Patched LocaliaCore slot loops, range checks, and safe player removal lookup.");
 
-        L.Debug($"Applied patches in {nameof(LocaliaCorePatch)}.");
+        CompatibilityPatchLog.Verbose(nameof(LocaliaCorePatch), $"Applied compatibility patches for {PluginConfig.MaxPlayers} player slots.");
     }
 
     [HarmonyWrapSafe]
@@ -243,6 +224,7 @@ public class LocaliaCorePatch : IModCompatibilityPatch
         var original = AccessTools.Method(targetType, methodName) ?? throw new MissingMethodException($"Unable to find {targetType?.FullName}::{methodName}().");
         var prefix = AccessTools.Method(typeof(LocaliaCorePatch), prefixName);
         harmony.Patch(original, prefix: new HarmonyMethod(prefix));
+        CompatibilityPatchLog.Verbose(nameof(LocaliaCorePatch), $"Patched {targetType?.FullName}::{methodName}() with {prefixName}.");
     }
 
     [HarmonyWrapSafe]
@@ -378,6 +360,7 @@ public class LocaliaCorePatch : IModCompatibilityPatch
         )
         {
             _logsVerboseMethod?.Invoke(null, [$"human available: {available}/{player}, credited: {completed}"]);
+            CompatibilityPatchLog.Verbose(nameof(LocaliaCorePatch), $"Human status changed: available {available}/{player}, credited {completed}.");
         }
     }
 
