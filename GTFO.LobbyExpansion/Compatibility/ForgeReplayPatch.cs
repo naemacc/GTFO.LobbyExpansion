@@ -1,6 +1,5 @@
 using GTFO.LobbyExpansion.Util;
 using HarmonyLib;
-using MonoMod.Cil;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -8,25 +7,25 @@ using System.Reflection.Emit;
 
 namespace GTFO.LobbyExpansion.Compatibility;
 
-public class ForgeReplayPatch : IModCompatibilityPatch
+public partial class ForgeReplayPatch : IModCompatibilityPatch
 {
     public const string PluginGuid = "NAinfini.ForgeReplay";
+    private const bool VerboseLogging = false;
     private const string BUILD_PAGES = "BuildPages";
-    private static readonly bool VerboseLogging = false; // Set to true temporarily for per-patch diagnostics.
+    private const string DIRECTOR_CHOOSE = "Choose";
+    private const string SUPPLY = "Supply";
+    private const string HOST_TOTALS = "HostTotals";
+    private const string WRITE = "Write";
 
     public static ForgeReplayPatch Instance { get; } = new();
 
     private static readonly Dictionary<FieldInfo, Array> ExpandedStaticPlayerArrays = [];
+    private static MethodInfo? _firstPersonForget;
+    private static MethodInfo? _replayCameraModeGetter;
     private FieldInfo[] _rosterPlayerArrays = [];
     private bool _rosterCapacityWarningLogged;
 
     private ForgeReplayPatch() { }
-
-    private static void LogVerbose(string message)
-    {
-        if (VerboseLogging)
-            L.Info($"[{nameof(ForgeReplayPatch)}] {message}");
-    }
 
     private static void LogWarning(string message) => L.Warning($"[{nameof(ForgeReplayPatch)}] {message}");
 
@@ -34,7 +33,8 @@ public class ForgeReplayPatch : IModCompatibilityPatch
 
     public void Apply(Harmony harmony)
     {
-        LogVerbose("BEGIN verbose patch details.");
+        CompatibilityPatchLog.Register(nameof(ForgeReplayPatch), static () => VerboseLogging);
+        CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"BEGIN verbose patch details.");
 
         var pluginInstance = BepInExUtil.GetPluginInstance(PluginGuid);
         var assembly = pluginInstance.GetType().Assembly;
@@ -50,11 +50,10 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         var runReport = PatchRunReport(harmony, assembly);
         PatchDirector(harmony, assembly);
         PatchReplayMetadata(harmony, assembly, replayScreen, runReport, analysis);
+        PatchAdditionalPlayerSlots(harmony, assembly);
+        PatchHostSynchronization(harmony, assembly);
 
-        // Optional extras for players 5+. Runs last and is fully isolated: a failure here can never abort the core patch above.
-        PatchOptionalExtras(harmony, assembly);
-
-        LogVerbose("END verbose patch details.");
+        CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"END verbose patch details.");
         L.Info($"[{nameof(ForgeReplayPatch)}] Compatibility patch applied.");
     }
 
@@ -66,7 +65,14 @@ public class ForgeReplayPatch : IModCompatibilityPatch
 
         var presence = AccessTools.Inner(hooks, "Presence");
         if (presence is not null)
-            PatchMethodSafe(harmony, presence, "Write", nameof(SlotUpperBound_Transpiler));
+            PatchMethodSafe(harmony, presence, WRITE, nameof(SlotUpperBound_Transpiler));
+
+        // Hooks.Supply.Write only forwards to HostSync.Supply when both slots are <= 3.
+        var supply = AccessTools.Inner(hooks, SUPPLY);
+        if (supply is not null)
+            PatchMethodSafe(harmony, supply, WRITE, nameof(SlotUpperBound_Transpiler));
+
+        PatchEnemyLimbRecordDiagnostic(harmony, hooks);
 
         PatchPlayerBounds(harmony, hooks, "NoteCharge");
         var noteCharge = AccessTools.Method(hooks, "NoteCharge");
@@ -75,7 +81,7 @@ public class ForgeReplayPatch : IModCompatibilityPatch
             try
             {
                 harmony.Patch(noteCharge, transpiler: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(StaticPlayerArrayAccess_Transpiler))));
-                LogVerbose("Patched static player-array access in Hooks::NoteCharge().");
+                CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Patched static player-array access in Hooks::NoteCharge().");
             }
             catch (Exception ex)
             {
@@ -102,10 +108,12 @@ public class ForgeReplayPatch : IModCompatibilityPatch
             PatchPlayerBounds(harmony, replayScreen, methodName);
         }
 
+        PatchPlayerBounds(harmony, replayScreen, "Tick"); // director result >= 4 means "enemy", not "player"
         PatchMethod(harmony, replayScreen, "Roster", nameof(RosterPlayerBounds_Transpiler));
         PatchMethod(harmony, replayScreen, "Mark", nameof(PlayerLocalArrays_Transpiler));
         PatchMethod(harmony, replayScreen, "Statistics", nameof(PlayerMatrix_Transpiler));
         PatchMethod(harmony, replayScreen, "RatingLayout", nameof(PlayerRatingLayout_Transpiler));
+        PatchMethodSafe(harmony, replayScreen, "Stats", nameof(StatsWidth_Transpiler));
 
         foreach (var outerMethod in new[] { BUILD_PAGES, "BuildCompare", "BuildRating", "RatingBody", "BuildTeamTable" })
         {
@@ -125,7 +133,7 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         harmony.Patch(advance,
             prefix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(StatsClock_Advance_Postfix))),
             postfix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(StatsClock_Advance_Postfix))));
-        LogVerbose("Patched StatsClock::Advance() for expanded player statistics.");
+        CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Patched StatsClock::Advance() for expanded player statistics.");
 
         return replayScreen;
     }
@@ -138,10 +146,35 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         PatchPlayerBounds(harmony, recorder, "FullState");
 
         var puppeteer = ReflectionUtil.GetRequiredTypeByName("Puppeteer", assembly);
+        var enemyLimb = AccessTools.Method(puppeteer, "EnemyLimb");
+        if (enemyLimb is not null)
+            harmony.Patch(enemyLimb, prefix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(EnemyLimb_DiagPrefix))));
         PatchPlayerBounds(harmony, puppeteer, "SyncPlayers");
 
         return puppeteer;
     }
+
+    private static void PatchEnemyLimbRecordDiagnostic(Harmony harmony, Type hooks)
+    {
+        var destroyed = AccessTools.Method(hooks, "EnemyLimbDestroyed");
+        if (destroyed is null)
+            return;
+
+        try
+        {
+            harmony.Patch(destroyed, prefix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(EnemyLimbRecord_DiagPrefix))));
+        }
+        catch (Exception ex)
+        {
+            LogWarning($"Skipping enemy-limb recording diagnostic: {ex.InnerException?.Message ?? ex.Message}");
+        }
+    }
+
+    private static void EnemyLimbRecord_DiagPrefix() =>
+        LogWarning("[diag] record enemy-limb hook fired (a limb was destroyed while this build was running)");
+
+    private static void EnemyLimb_DiagPrefix(int entity, ulong limb) =>
+        LogWarning($"[diag] replay enemy-limb event: entity={entity} limb={limb}");
 
     private static Type PatchAnalysis(Harmony harmony, Assembly assembly)
     {
@@ -155,7 +188,7 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         {
             harmony.Patch(AccessTools.Method(analysis, "Run"),
                 ilmanipulator: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(PlayerBounds_Manipulator))));
-            LogVerbose("Patched Analysis::Run() player bounds.");
+            CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Patched Analysis::Run() player bounds.");
         }
         catch (Exception ex)
         {
@@ -163,7 +196,14 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         }
 
         PatchPlayerBounds(harmony, analysis, "EstimateStruck");
+        PatchMethodSafe(harmony, analysis, "EstimateStruck", nameof(SlotUpperBound_Transpiler));
         PatchPlayerBounds(harmony, analysis, "TakeSnapshot");
+        PatchPlayerBounds(harmony, analysis, "Take");
+        PatchPlayerBounds(harmony, analysis, "Wiped");
+        PatchPlayerBounds(harmony, analysis, "Rescued");
+        PatchPlayerBounds(harmony, analysis, "NearestPlayer");
+        PatchSlotMasks(harmony, analysis, "EstimateShot");
+        // NOTE: Analysis.Run intentionally gets no SlotUpperBound - it causes "IL Compile Error".
         PatchSlotMasks(harmony, analysis, "Take");
         PatchSlotMasks(harmony, analysis, "Infer");
         PatchSlotMasks(harmony, analysis, "WeaponOf");
@@ -181,7 +221,7 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         {
             harmony.Patch(AccessTools.Method(analysis, "Run"),
                 postfix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(LogReportFailure_Postfix))));
-            LogVerbose("Patched Analysis::Run() report-failure diagnostics.");
+            CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Patched Analysis::Run() report-failure diagnostics.");
         }
         catch (Exception ex)
         {
@@ -197,6 +237,12 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         PatchSlotMasks(harmony, inference, "HealthSeen");
         PatchSlotMasks(harmony, inference, "TakenFraction");
         PatchPlayerBounds(harmony, inference, "Sample");
+        foreach (var name in new[] { "Woke", "Reviver", "Retracted" })
+            PatchPlayerBounds(harmony, inference, name);
+        PatchPlayerBoundsAllOverloads(harmony, inference, "Settle"); // Settle(Drop) / Settle(Wakeup) are overloaded
+        PatchSlotMasks(harmony, inference, "Take");
+        PatchMethodSafe(harmony, inference, "Take", nameof(SlotUpperBound_Transpiler));
+        PatchMethodSafe(harmony, inference, "Retracted", nameof(SlotUpperBound_Transpiler));
 
         var highlights = ReflectionUtil.GetRequiredTypeByName("Highlights", assembly);
         PatchPlayerBounds(harmony, highlights, "Pick");
@@ -206,8 +252,9 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         var hitMatch = ReflectionUtil.GetRequiredTypeByName("HitMatch", assembly);
         PatchSlotMasks(harmony, hitMatch, "Hit");
         PatchSlotMasks(harmony, hitMatch, "Shot");
+        PatchMethodSafe(harmony, hitMatch, "Match", nameof(StackallocPlayerSpan_Transpiler));
 
-        foreach (var methodName in new[] { "WieldedOf", "StandInOf" })
+        foreach (var methodName in new[] { "WieldedOf", "StandInOf", "SyncPlayers" })
             PatchSlotMasks(harmony, puppeteer, methodName);
 
         var noiseRebuild = ReflectionUtil.GetRequiredTypeByName("NoiseRebuild", assembly);
@@ -216,11 +263,14 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         PatchPlayerBounds(harmony, noiseRebuild, "Nearest");
 
         var firstPerson = ReflectionUtil.GetRequiredTypeByName("FirstPerson", assembly);
-        PatchSlotMasks(harmony, firstPerson, "Muzzle");
+        // FirstPerson.Keep also has gear-slot arrays/loops of 4 (primary/special/tool/melee); those must stay 4, so only its player masks are patched.
+        foreach (var name in new[] { "Muzzle", "Frame", "Sway", "Keep", "Event", "Charge" })
+            PatchSlotMasks(harmony, firstPerson, name);
 
         var replayer = ReflectionUtil.GetRequiredTypeByName("Replayer", assembly);
         InitializeCardPaging(replayer, replayScreen);
         PatchSlotMasks(harmony, replayer, "LandedAt");
+        PatchReplayAnalysisRecovery(harmony, replayer);
     }
 
     private static Type PatchRunReport(Harmony harmony, Assembly assembly)
@@ -232,7 +282,7 @@ public class ForgeReplayPatch : IModCompatibilityPatch
             try
             {
                 harmony.Patch(constructor, transpiler: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(PlayerMatrixAllocations_Transpiler))));
-                LogVerbose($"Patched player-matrix allocation in {constructor.DeclaringType?.FullName}..ctor().");
+                CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Patched player-matrix allocation in {constructor.DeclaringType?.FullName}..ctor().");
             }
             catch (Exception ex)
             {
@@ -260,14 +310,16 @@ public class ForgeReplayPatch : IModCompatibilityPatch
     private static void PatchDirector(Harmony harmony, Assembly assembly)
     {
         var director = ReflectionUtil.GetRequiredTypeByName("Director", assembly);
-        PatchPlayerBounds(harmony, director, "Choose");
+        PatchPlayerBounds(harmony, director, DIRECTOR_CHOOSE);
         PatchPlayerBounds(harmony, director, "EnemyScore");
+        PatchMethodSafe(harmony, director, DIRECTOR_CHOOSE, nameof(StackallocPlayerSpan_Transpiler));
+        PatchMethodSafe(harmony, director, DIRECTOR_CHOOSE, nameof(EnemyLoopStart_Transpiler));
 
         try
         {
-            harmony.Patch(AccessTools.Method(director, "Choose"),
+            harmony.Patch(AccessTools.Method(director, DIRECTOR_CHOOSE),
                 finalizer: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(DirectorChoose_Finalizer))));
-            LogVerbose("Patched Director::Choose() finalizer.");
+            CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Patched Director::Choose() finalizer.");
         }
         catch (Exception ex)
         {
@@ -275,10 +327,20 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         }
     }
 
+    private static Exception? DirectorChoose_Finalizer(Exception? __exception, int current, ref int __result)
+    {
+        if (__exception is null)
+            return null;
+
+        __result = current;
+        return null;
+    }
+
     private static void PatchReplayMetadata(Harmony harmony, Assembly assembly, Type replayScreen, Type runReport, Type analysis)
     {
         var replayCamera = ReflectionUtil.GetRequiredTypeByName("ReplayCamera", assembly);
         PatchPlayerBounds(harmony, replayCamera, "WatchEnemy");
+        PatchReplayCameraModeReset(harmony, replayCamera);
 
         var replayProbe = ReflectionUtil.GetRequiredTypeByName("ReplayProbe", assembly);
         PatchSlotMasks(harmony, replayProbe, "Watch");
@@ -286,6 +348,7 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         var replayList = ReflectionUtil.GetRequiredTypeByName("ReplayList", assembly);
         PatchPlayerBounds(harmony, replayList, "Slots");
         PatchPlayerBounds(harmony, replayList, "RatingText");
+        PatchMethodSafe(harmony, replayList, "Players", nameof(TeamReportTotalRow_Transpiler));
 
         var ratingStore = ReflectionUtil.GetRequiredTypeByName("RatingStore", assembly);
         PatchMethod(harmony, ratingStore, "Record", nameof(PlayerRange_Transpiler));
@@ -313,544 +376,368 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         PatchPlayerBounds(harmony, summary, "Decode");
     }
 
-    // Resize static player arrays at allocation time; this avoids early type initialization and static-readonly field writes.
-    // Reflection only inspects third-party arrays matching the player-state name filter; it does not read or write their values here.
-#pragma warning disable S3011
-    private static void PatchStaticArrayInitializers(Harmony harmony, Assembly assembly)
+    private static void PatchReplayCameraModeReset(Harmony harmony, Type replayCamera)
     {
-        var transpiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(StaticPlayerArrays_Transpiler)));
-        var postfix = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(InitializeStaticPlayerArrays_Postfix)));
-        foreach (var type in GetTypes(assembly))
+        var firstPerson = GetTypes(replayCamera.Assembly).FirstOrDefault(type => type.Name == "FirstPerson");
+        _firstPersonForget = firstPerson is null ? null : AccessTools.Method(firstPerson, "Forget");
+        _replayCameraModeGetter = AccessTools.PropertyGetter(replayCamera, "Mode");
+        var setMode = AccessTools.Method(replayCamera, "SetMode");
+        if (_firstPersonForget is null || _replayCameraModeGetter is null || setMode is null)
         {
-            if (type.ContainsGenericParameters)
-                continue;
+            LogWarning("Skipping first-person camera-transition reset: Forge Replay mode or FirstPerson.Forget was not found.");
+            return;
+        }
 
-            if (!type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-                .Any(field => field.FieldType.IsArray && field.FieldType.GetArrayRank() <= 2 && IsPlayerArrayField(field)))
-                continue;
-
-            var constructor = type.TypeInitializer;
-            if (constructor is not null)
-            {
-                harmony.Patch(constructor, postfix: postfix, transpiler: transpiler);
-                LogVerbose($"Patched static player-array initialization in {type.FullName}.");
-            }
+        try
+        {
+            harmony.Patch(setMode,
+                prefix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(ReplayCamera_SetMode_Prefix))),
+                postfix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(ReplayCamera_SetMode_Postfix))));
+            CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Installed first-person equipment refresh when leaving Eye view.");
+        }
+        catch (Exception ex)
+        {
+            LogWarning($"Skipping first-person camera-transition reset: {ex.InnerException?.Message ?? ex.Message}");
         }
     }
-#pragma warning restore S3011
 
-    // Forge Replay static-array reflection is safe because it only initializes labels within its own player-slot array.
-    // The private Numbers field is read after its declaring type's initializer and only its expanded player labels are set.
-#pragma warning disable S3011
-    [HarmonyWrapSafe]
-    private static void InitializeStaticPlayerArrays_Postfix(MethodBase __originalMethod)
+    private static void ReplayCamera_SetMode_Prefix(object[] __args, ref bool __state)
     {
-        if (__originalMethod.DeclaringType?.GetField("Numbers", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(null) is not string[] numbers)
+        var currentMode = _replayCameraModeGetter?.Invoke(null, null)?.ToString();
+        var requestedMode = __args.Length > 0 ? __args[0]?.ToString() : null;
+        __state = currentMode == "Eye" && requestedMode != "Eye";
+    }
+
+    private static void ReplayCamera_SetMode_Postfix(bool __state)
+    {
+        if (!__state || _firstPersonForget is null)
             return;
 
-        for (var slot = 0; slot < numbers.Length; slot++)
-            numbers[slot] = (slot + 1).ToString();
-    }
-#pragma warning restore S3011
-
-    // Forge Replay constructor reflection is safe because it inspects only array fields whose names match player-slot state.
-    // It only installs postfixes on constructors of those types; no unrelated private members are invoked or changed.
-#pragma warning disable S3011
-    private static void PatchInstanceConstructors(Harmony harmony, Assembly assembly)
-    {
-        foreach (var type in GetTypes(assembly))
+        try
         {
-            if (type.ContainsGenericParameters)
-                continue;
-
-            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                .Where(field => field.FieldType.IsArray
-                    && field.FieldType.GetArrayRank() <= 2
-                    && IsPlayerField(field.Name));
-
-            if (!fields.Any())
-                continue;
-
-            foreach (var constructor in type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
-            {
-                harmony.Patch(constructor, postfix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(ExpandInstanceArrays_Postfix))));
-                LogVerbose($"Patched player-array expansion in {constructor.DeclaringType?.FullName}..ctor().");
-            }
+            _firstPersonForget.Invoke(null, null);
+        }
+        catch (TargetInvocationException ex)
+        {
+            LogWarning($"First-person equipment refresh failed after leaving Eye view: {ex.InnerException?.Message ?? ex.Message}");
         }
     }
-#pragma warning restore S3011
 
-    // Forge Replay postfix reflection is safe because it copies existing values and enlarges only player-slot array fields.
-    // Fields are selected by rank and player-state name; the replacement preserves existing contents and only increases capacity.
-#pragma warning disable S3011
+    private static void PatchAdditionalPlayerSlots(Harmony harmony, Assembly assembly)
+    {
+        var replayAssist = GetTypes(assembly).FirstOrDefault(type => type.Name == "ReplayAssist");
+        if (replayAssist is not null)
+            PatchPlayerBounds(harmony, replayAssist, "Frame");
+
+        var replayCamera = GetTypes(assembly).FirstOrDefault(type => type.Name == "ReplayCamera");
+        if (replayCamera is not null)
+        {
+            PatchPlayerBounds(harmony, replayCamera, "Keys");
+            PatchPlayerBounds(harmony, replayCamera, "Place");
+            PatchStaticPlayerArrayAccessesIn(harmony, replayCamera, "Keys", "Place");
+        }
+
+        var replayKeys = GetTypes(assembly).FirstOrDefault(type => type.Name == "ReplayKeys");
+        if (replayKeys is not null)
+        {
+            PatchPlayerBounds(harmony, replayKeys, "Load");
+            PatchStaticPlayerArrayAccesses(harmony, replayKeys);
+        }
+
+        var carried = GetTypes(assembly).FirstOrDefault(type => type.Name == "Carried");
+        if (carried is not null)
+            PatchPlayerBounds(harmony, carried, "Frame");
+
+        var deployables = GetTypes(assembly).FirstOrDefault(type => type.Name == "Deployables");
+        if (deployables is not null)
+        {
+            PatchSlotMasks(harmony, deployables, "Note");
+            PatchSlotMasks(harmony, deployables, "NoteFoam");
+        }
+
+        var eventPresenter = GetTypes(assembly).FirstOrDefault(type => type.Name == "EventPresenter");
+        if (eventPresenter is not null)
+        {
+            foreach (var methodName in new[] { "Present", "Shot", "Downed", "StateChanged" })
+                PatchSlotMasks(harmony, eventPresenter, methodName);
+            PatchPlayerBounds(harmony, eventPresenter, "DownedAt");
+        }
+
+        var statsExport = GetTypes(assembly).FirstOrDefault(type => type.Name == "StatsExport");
+        if (statsExport is not null)
+        {
+            PatchPlayerBounds(harmony, statsExport, "Json");
+            PatchMethodSafe(harmony, statsExport, "Json", nameof(PlayerRangeAny_Transpiler));
+        }
+
+        var reportJson = GetTypes(assembly).FirstOrDefault(type => type.Name == "ReportJson");
+        if (reportJson is not null)
+        {
+            PatchPlayerBounds(harmony, reportJson, WRITE);
+            PatchGeneratedPlayerMethods(harmony, reportJson, WRITE);
+        }
+    }
+
+    private static void PatchHostSynchronization(Harmony harmony, Assembly assembly)
+    {
+        if (PluginConfig.MaxPlayers > HostLinkSlotCapacity)
+            LogWarning($"Forge Replay stored host-link snapshots cover at most {HostLinkSlotCapacity} player slots; slots above that are still host-synced live but are not stored in the replay.");
+        if (PluginConfig.MaxPlayers > HostWireSlotLimit)
+            LogWarning($"Forge Replay host-sync packets address at most {HostWireSlotLimit} player slots; configured slots above that are not host-synced.");
+
+        var hostLink = GetTypes(assembly).FirstOrDefault(type => type.Name == "HostLink");
+        var hostSync = GetTypes(assembly).FirstOrDefault(type => type.Name == "HostSync");
+        if (hostLink is null || hostSync is null)
+        {
+            LogWarning("Skipping expanded Forge Replay host sync: HostLink or HostSync was not found.");
+            return;
+        }
+
+        // The stored link keeps Forge Replay's file format; only its slot loop and mask widen.
+        PatchMethodSafe(harmony, hostLink, "ReadLink", nameof(HostReadLink_Transpiler));
+        PatchMethodSafe(harmony, hostLink, "WriteLink", nameof(HostWriteLink_Transpiler));
+        PatchStaticPlayerArrayAccessesIn(harmony, hostSync, "HostTick");
+
+        foreach (var type in GetTypes(assembly))
+        {
+            if (!AccessTools.GetDeclaredMethods(type).Any(m => m.Name == "HostTotalsOf"))
+                continue;
+
+            PatchPlayerBounds(harmony, type, "HostTotalsOf");
+            PatchSlotMasks(harmony, type, "Tally");
+        }
+
+        var analysis = GetTypes(assembly).FirstOrDefault(type => type.Name == "Analysis");
+        if (analysis is not null)
+            PatchPlayerBounds(harmony, analysis, "TakeSnapshot");
+
+        // Everything below only makes sense once both ends speak the new packet format, so it is all-or-nothing.
+        if (!HostWire.TryInstall(harmony, assembly, hostLink, hostSync))
+        {
+            LogWarning("Forge Replay host sync stays in its original four-slot packet format; players 5+ are not host-synced.");
+            return;
+        }
+
+        PatchHostSyncNetworkVersion(harmony, hostSync);
+        PatchMethodSafe(harmony, hostSync, "HostTick", nameof(HostSyncSnapshot_Transpiler));
+        foreach (var methodName in new[] { "Hit", "Hurt", SUPPLY, "Pack", "Ray" })
+            PatchMethodSafe(harmony, hostSync, methodName, nameof(HostSlotBounds_Transpiler));
+        PatchMethodSafe(harmony, hostSync, "Wake", nameof(HostWakeSlot_Transpiler));
+    }
+
+    // WriteLink/ReadLink keep an int slot mask, so the stored link covers at most 32 slots.
+    private const int HostLinkSlotCapacity = 32;
+
+    // Host-sync packets address slots with one byte; slot + 1 (the "none" encoding of Wake/Hurt) must still fit in it.
+    private const int HostWireSlotLimit = 254;
+
+    private static int GetHostPlayerCount() => Math.Min((int)PluginConfig.MaxPlayers, HostLinkSlotCapacity);
+
+    private static int GetHostPlayerMask()
+    {
+        var count = GetHostPlayerCount();
+        return count >= HostLinkSlotCapacity ? -1 : (1 << count) - 1;
+    }
+
+    private static int GetHostWireSlotCount() => Math.Min((int)PluginConfig.MaxPlayers, HostWireSlotLimit);
+
+    private static int GetHostWireLastSlot() => GetHostWireSlotCount() - 1;
+
+    private static void PatchHostSyncNetworkVersion(Harmony harmony, Type hostSync)
+    {
+        var install = AccessTools.Method(hostSync, "Install");
+        if (install is null)
+        {
+            LogWarning("Forge Replay HostSync.Install was not found; the original and widened host-sync packet formats may be mixed.");
+            return;
+        }
+
+        try
+        {
+            harmony.Patch(install, postfix: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(HostSyncInstall_Postfix))));
+            CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Installed runtime host-sync content-tag update.");
+        }
+        catch (Exception ex)
+        {
+            LogWarning($"Skipping Forge Replay host-sync content-tag patch: {ex.InnerException?.Message ?? ex.Message}");
+        }
+    }
+
+    // The tag is derived from Forge Replay's own value, so a Forge Replay format bump still separates incompatible peers.
+    private static void HostSyncInstall_Postfix(MethodBase __originalMethod)
+    {
+        var hostSync = __originalMethod.DeclaringType;
+        var networkField = hostSync is null ? null : AccessTools.GetDeclaredFields(hostSync)
+            .FirstOrDefault(field => field.IsStatic && field.FieldType.Name == "NetChannel");
+        var network = networkField?.GetValue(null);
+        var content = network is null ? null : AccessTools.Property(network.GetType(), "Content");
+        if (network is null || content?.SetMethod is null)
+        {
+            LogWarning("Unable to set the Forge Replay host-sync content tag: NetChannel.Content was not found after Install.");
+            return;
+        }
+
+        try
+        {
+            var current = content.GetMethod is null ? null : content.GetValue(network) as string;
+            var tag = string.IsNullOrEmpty(current) ? "frpl" : current;
+            if (!tag.EndsWith(HostWire.ContentSuffix, StringComparison.Ordinal))
+                content.SetValue(network, tag + HostWire.ContentSuffix);
+        }
+        catch (Exception ex)
+        {
+            LogWarning($"Unable to update the Forge Replay host-sync content tag: {ex.InnerException?.Message ?? ex.Message}");
+        }
+    }
+
     [HarmonyWrapSafe]
-    private static void ExpandInstanceArrays_Postfix(object __instance)
+    private static IEnumerable<CodeInstruction> HostWriteLink_Transpiler(IEnumerable<CodeInstruction> instructions)
     {
-        if (__instance is null)
-            return;
+        var codes = instructions.ToList();
+        var originalCodes = codes.Select(code => new CodeInstruction(code)).ToList();
+        var loopBounds = ReplaceHostPlayerLoopBounds(codes);
+        var masks = ReplaceHostMask(codes, 15, nameof(GetHostPlayerMask));
+        if (loopBounds != 1 || masks != 1)
+        {
+            LogWarning($"Skipping Forge Replay HostLink.WriteLink widening: found {loopBounds} player loops and {masks} masks (expected 1/1).");
+            return originalCodes;
+        }
 
-        var type = __instance.GetType();
-        foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
-            ExpandInstanceArray(__instance, field);
+        return codes;
     }
 
-    private static void ExpandInstanceArray(object instance, FieldInfo field)
+    [HarmonyWrapSafe]
+    private static IEnumerable<CodeInstruction> HostReadLink_Transpiler(IEnumerable<CodeInstruction> instructions)
     {
-        if (!field.FieldType.IsArray || field.FieldType.GetArrayRank() is < 1 or > 2 || !IsPlayerField(field.Name))
-            return;
-
-        if (field.GetValue(instance) is not Array array)
-            return;
-
-        var size = PlayerArrayLength(field.Name);
-        if (size <= array.GetLength(0))
-            return;
-
-        var lengths = Enumerable.Range(0, array.Rank).Select(array.GetLength).ToArray();
-        lengths[0] = size;
-        var expanded = Array.CreateInstance(field.FieldType.GetElementType()!, lengths);
-        Array.Copy(array, expanded, array.Length);
-        InitializeExpandedArrayElements(expanded);
-        field.SetValue(instance, expanded);
-        LogVerbose($"Expanded {instance.GetType().FullName}.{field.Name} from {array.GetLength(0)} to {size} slots.");
-    }
-#pragma warning restore S3011
-
-    private static bool IsPlayerField(string name)
-    {
-        var lower = name.ToLowerInvariant();
-        if (lower is "gearslots" or "loadoutslots" or "itemslots" or "flashnames" or "blockslots" or "hintnames"
-            or "_loadout" or "_on" or "_asked")
-            return false;
-
-        return lower is "inrecording" or "noaimtold" or "topweapon" or "topenemy" or "tagsplaced" or "numbers" or "chatlabels" or "_hosted" or "_guessed"
-            or "_matchcounts" or "_lastusems" or "_gave" or "_lastdropms" or "_grabbedms"
-            or "healedshare" or "foamfired" or "boxesby" or "levelitemheld" or "_in"
-            or "ally" or "seen" or "lastinteract" or "lastthrow" or "blocks" or "gave" or "got"
-            || lower.Contains("slot") || lower.Contains("player") || lower.Contains("mate")
-            || lower.Contains("holder") || lower.Contains("health") || lower.Contains("infection")
-            || lower.Contains("damage")
-            || lower.Contains("stamina") || lower.Contains("down") || lower.Contains("aim")
-            || lower.Contains("wield") || lower.Contains("kit") || lower.Contains("gear")
-            || lower.Contains("boost") || lower.Contains("shot") || lower.Contains("hurt")
-            || lower.Contains("rescue") || lower.Contains("pack") || lower.Contains("sentry")
-            || lower.Contains("mine") || lower.Contains("ammo") || lower.Contains("present")
-            || lower.Contains("status") || lower.Contains("name") || lower.Contains("loadout")
-            || lower.Contains("card") || lower.Contains("radar") || lower.Contains("grade")
-            || lower.Contains("rating") || lower.Contains("carry") || lower.Contains("everheld")
-            || lower.Contains("known") || lower.Contains("parts") || lower.Contains("motion")
-            || lower.Contains("place") || lower.Contains("hands") || lower.Contains("hosted")
-            || lower.Contains("guessed") || lower.Contains("anchor") || lower.Contains("swing")
-            || lower.Contains("charg") || lower.Contains("kindof") || lower.Contains("retry")
-            || lower.Contains("asked") || lower.Contains("agents") || lower.Contains("bodies")
-            || lower.Contains("totals")
-            || lower.Contains("remote");
-    }
-
-    private static IEnumerable<Type> GetTypes(Assembly assembly)
-    {
-        try { return assembly.GetTypes(); }
-        catch (ReflectionTypeLoadException ex) { return ex.Types.Where(type => type is not null)!; }
-    }
-
-    private static IEnumerable<CodeInstruction> StaticPlayerArrays_Transpiler(IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
-    {
-        var declaringType = __originalMethod.DeclaringType
-            ?? throw new InvalidOperationException("Forge Replay static constructor has no declaring type.");
-        var playerFields = GetStaticPlayerArrayFields(declaringType);
-        var codes = new List<CodeInstruction>(instructions);
+        var codes = instructions.ToList();
+        var originalCodes = codes.Select(code => new CodeInstruction(code)).ToList();
+        var getCapacity = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetHostPlayerCount));
+        var getMask = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetHostPlayerMask));
+        var arrayCount = 0;
 
         for (var i = 0; i < codes.Count - 1; i++)
         {
-            if (codes[i + 1].opcode != OpCodes.Newarr
-                || !TryGetStoredPlayerField(codes, i + 2, playerFields, out var field, out var storeIndex)
-                || !TryGetArraySizeGetter(codes[i], field, out var getter))
-                continue;
-
-            var initializeArrayIndex = FindInitializeArrayCall(codes, i + 2, storeIndex);
-            if (initializeArrayIndex >= 0)
+            if (codes[i].LoadsConstant(4) && codes[i + 1].opcode == OpCodes.Newarr
+                && codes[i + 1].operand is Type { Name: HOST_TOTALS })
             {
-                var elementType = field.FieldType.GetElementType()!;
-                var expand = AccessTools.Method(typeof(ForgeReplayPatch), nameof(ExpandInitializedArray))!
-                    .MakeGenericMethod(elementType);
-                codes.Insert(initializeArrayIndex + 1, new CodeInstruction(OpCodes.Call, getter));
-                codes.Insert(initializeArrayIndex + 2, new CodeInstruction(OpCodes.Call, expand));
-            }
-            else
-            {
-                ReplaceIntegerWithCall(codes[i], getter);
+                codes[i].opcode = OpCodes.Call;
+                codes[i].operand = getCapacity;
+                arrayCount++;
             }
         }
 
-        for (var i = 0; i < codes.Count; i++)
+        var loopBounds = ReplaceHostPlayerLoopBounds(codes);
+        var masks = ReplaceHostMask(codes, 15, getMask);
+        if (arrayCount != 1 || loopBounds != 1 || masks != 1)
         {
-            if (!TryGetTwoDimensionalPlayerField(codes, i, playerFields, out var field))
-                continue;
-
-            var dimension = FindPlayerDimension(codes, i, field);
-            ReplaceIntegerWithCall(codes[dimension], AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers)));
+            LogWarning($"Skipping Forge Replay HostLink.ReadLink widening: found {arrayCount} HostTotals arrays, {loopBounds} player loops, and {masks} masks (expected 1/1/1).");
+            return originalCodes;
         }
 
         return codes;
     }
 
-    // Private-field metadata is read only from Forge Replay and filtered to player-array fields before it guides allocation rewrites.
-#pragma warning disable S3011
-    private static HashSet<FieldInfo> GetStaticPlayerArrayFields(Type type) =>
-        [.. type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-            .Where(field => field.FieldType.IsArray && field.FieldType.GetArrayRank() is 1 or 2 && IsPlayerArrayField(field))];
-#pragma warning restore S3011
-
-    private static bool TryGetStoredPlayerField(List<CodeInstruction> codes, int start, HashSet<FieldInfo> playerFields, out FieldInfo field, out int storeIndex)
-    {
-        for (var i = start; i < codes.Count; i++)
-        {
-            if (codes[i].opcode != OpCodes.Stsfld)
-                continue;
-
-            if (codes[i].operand is FieldInfo storedField && playerFields.Contains(storedField))
-            {
-                field = storedField;
-                storeIndex = i;
-                return true;
-            }
-
-            break;
-        }
-
-        field = null!;
-        storeIndex = -1;
-        return false;
-    }
-
-    private static int FindInitializeArrayCall(List<CodeInstruction> codes, int start, int end)
-    {
-        for (var i = start; i < end; i++)
-        {
-            if (codes[i].opcode == OpCodes.Call
-                && codes[i].operand is MethodInfo method
-                && method.DeclaringType == typeof(System.Runtime.CompilerServices.RuntimeHelpers)
-                && method.Name == nameof(System.Runtime.CompilerServices.RuntimeHelpers.InitializeArray))
-                return i;
-        }
-
-        return -1;
-    }
-
-    private static bool TryGetArraySizeGetter(CodeInstruction instruction, FieldInfo field, out MethodInfo getter)
-    {
-        if (field.Name == "LastStatus" && instruction.opcode == OpCodes.Ldc_I4_S
-            && Convert.ToInt32(instruction.operand) == 28)
-        {
-            getter = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetPlayerStatusLength));
-            return true;
-        }
-
-        if (IsBodyStateField(field) && instruction.opcode == OpCodes.Ldc_I4_S
-            && Convert.ToInt32(instruction.operand) == 36)
-        {
-            getter = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetBodyStateLength));
-            return true;
-        }
-
-        if (instruction.opcode == OpCodes.Ldc_I4_4)
-        {
-            getter = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-            return true;
-        }
-
-        getter = null!;
-        return false;
-    }
-
-    private static bool TryGetTwoDimensionalPlayerField(List<CodeInstruction> codes, int index, HashSet<FieldInfo> playerFields, out FieldInfo field)
-    {
-        if (codes[index].opcode == OpCodes.Newobj
-            && codes[index].operand is ConstructorInfo constructor
-            && constructor.DeclaringType?.IsArray == true
-            && constructor.DeclaringType.GetArrayRank() == 2
-            && TryGetStoredPlayerField(codes, index + 1, playerFields, out field, out _))
-            return true;
-
-        field = null!;
-        return false;
-    }
-
-    private static int FindPlayerDimension(List<CodeInstruction> codes, int arrayConstructor, FieldInfo field)
-    {
-        var firstDimension = arrayConstructor - 2;
-        if (firstDimension >= 0 && codes[firstDimension].opcode == OpCodes.Ldc_I4_4)
-            return firstDimension;
-
-        throw new InvalidOperationException($"Unable to find the first player dimension for {field.DeclaringType?.FullName}.{field.Name}.");
-    }
-
-    private static T[] ExpandInitializedArray<T>(T[] array, int length)
-    {
-        if (array.Length >= length)
-            return array;
-
-        var expanded = new T[length];
-        Array.Copy(array, expanded, array.Length);
-        return expanded;
-    }
-
-    private static Array GetExpandedStaticPlayerArray(RuntimeFieldHandle fieldHandle)
-    {
-        var field = FieldInfo.GetFieldFromHandle(fieldHandle);
-        return ExpandStaticPlayerArray(field);
-    }
-
-    private static Array ExpandStaticPlayerArray(FieldInfo field)
-    {
-        lock (ExpandedStaticPlayerArrays)
-        {
-            if (ExpandedStaticPlayerArrays.TryGetValue(field, out var cached))
-                return cached;
-
-            if (field.GetValue(null) is not Array array)
-                throw new InvalidOperationException($"Forge Replay player field {field.DeclaringType?.FullName}.{field.Name} is not initialized as an array.");
-
-            var length = PlayerArrayLength(field);
-            if (array.GetLength(0) >= length)
-            {
-                ExpandedStaticPlayerArrays.Add(field, array);
-                return array;
-            }
-
-            var lengths = Enumerable.Range(0, array.Rank).Select(array.GetLength).ToArray();
-            lengths[0] = length;
-            var expanded = Array.CreateInstance(field.FieldType.GetElementType()!, lengths);
-            Array.Copy(array, expanded, array.Length);
-            InitializeExpandedArrayElements(expanded);
-
-            if (expanded is string[] strings)
-            {
-                for (var i = 0; i < strings.Length; i++)
-                    strings[i] ??= field.Name == "Numbers"
-                        ? (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture)
-                        : "";
-            }
-
-            ExpandedStaticPlayerArrays.Add(field, expanded);
-            LogVerbose($"Expanded static player array {field.DeclaringType?.FullName}.{field.Name} from {array.GetLength(0)} to {length} slots.");
-            return expanded;
-        }
-    }
-
-    private static void ReplaceIntegerWithCall(CodeInstruction instruction, MethodInfo getter)
-    {
-        instruction.opcode = OpCodes.Call;
-        instruction.operand = getter;
-    }
-
-    private static void PlayerBounds_Manipulator(ILContext il)
-    {
-        var getMax = il.Import(AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers)));
-        foreach (var instr in il.Instrs)
-        {
-            if (instr.OpCode != Mono.Cecil.Cil.OpCodes.Ldc_I4_4)
-                continue;
-
-            var next = instr.Next;
-            while (next is not null && next.OpCode.Code is Mono.Cecil.Cil.Code.Conv_I8 or Mono.Cecil.Cil.Code.Conv_U8 or Mono.Cecil.Cil.Code.Conv_I or Mono.Cecil.Cil.Code.Conv_U)
-                next = next.Next;
-
-            if (next is null || next.OpCode.Code is not (
-                Mono.Cecil.Cil.Code.Clt or Mono.Cecil.Cil.Code.Clt_Un or Mono.Cecil.Cil.Code.Cgt or Mono.Cecil.Cil.Code.Cgt_Un
-                or Mono.Cecil.Cil.Code.Blt or Mono.Cecil.Cil.Code.Blt_S or Mono.Cecil.Cil.Code.Blt_Un or Mono.Cecil.Cil.Code.Blt_Un_S
-                or Mono.Cecil.Cil.Code.Bge or Mono.Cecil.Cil.Code.Bge_S or Mono.Cecil.Cil.Code.Bge_Un or Mono.Cecil.Cil.Code.Bge_Un_S
-                or Mono.Cecil.Cil.Code.Ble or Mono.Cecil.Cil.Code.Ble_S or Mono.Cecil.Cil.Code.Bgt or Mono.Cecil.Cil.Code.Bgt_S))
-                continue;
-
-            instr.OpCode = Mono.Cecil.Cil.OpCodes.Call;
-            instr.Operand = getMax;
-        }
-    }
-
-    private static void PatchPlayerBounds(Harmony harmony, Type type, string methodName)
-    {
-        var method = AccessTools.Method(type, methodName);
-        if (method is null)
-        {
-            LogWarning($"Skipping Forge Replay PlayerBounds patch for {type.FullName}::{methodName}(): method not found.");
-            return;
-        }
-        try
-        {
-            harmony.Patch(method, transpiler: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(PlayerBounds_Transpiler))));
-            LogVerbose($"Patched player bounds for {type.FullName}::{methodName}().");
-        }
-        catch (Exception ex)
-        {
-            LogWarning($"Skipping Forge Replay patch for {type.FullName}::{methodName}(): {ex.InnerException?.Message ?? ex.Message}");
-        }
-    }
-
-    private static void PatchSlotMasks(Harmony harmony, Type type, string methodName)
-    {
-        var method = AccessTools.Method(type, methodName);
-        if (method is null)
-        {
-            LogWarning($"Skipping Forge Replay slot-mask patch for {type.FullName}::{methodName}(): method not found.");
-            return;
-        }
-
-        try
-        {
-            harmony.Patch(method, transpiler: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(SlotMask_Transpiler))));
-            LogVerbose($"Patched slot masks for {type.FullName}::{methodName}().");
-        }
-        catch (Exception ex)
-        {
-            LogWarning($"Skipping Forge Replay slot-mask patch for {type.FullName}::{methodName}(): {ex.GetType().Name}: {ex.InnerException?.Message ?? ex.Message}");
-        }
-    }
-
-#pragma warning disable S3011
-    private static void PatchStaticPlayerArrayAccesses(Harmony harmony, Type type)
-    {
-        if (GetStaticPlayerArrayFields(type).Count == 0)
-            return;
-
-        var transpiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(StaticPlayerArrayAccess_Transpiler)));
-        var methods = type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
-            .Where(method => !method.ContainsGenericParameters && method.GetMethodBody() is not null);
-        foreach (var method in methods)
-        {
-            harmony.Patch(method, transpiler: transpiler);
-            LogVerbose($"Patched static player-array access in {method.DeclaringType?.FullName}::{method.Name}().");
-        }
-    }
-#pragma warning restore S3011
-
     [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> StaticPlayerArrayAccess_Transpiler(IEnumerable<CodeInstruction> instructions)
+    private static IEnumerable<CodeInstruction> HostSyncSnapshot_Transpiler(IEnumerable<CodeInstruction> instructions)
     {
-        var codes = new List<CodeInstruction>(instructions);
-        var expand = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetExpandedStaticPlayerArray));
-        var i = 0;
-        while (i < codes.Count)
-        {
-            if (codes[i].opcode != OpCodes.Ldsfld
-                || codes[i].operand is not FieldInfo field
-                || !field.FieldType.IsArray
-                || field.FieldType.GetArrayRank() is < 1 or > 2
-                || !IsPlayerArrayField(field))
-            {
-                i++;
-                continue;
-            }
-
-            codes[i].opcode = OpCodes.Ldtoken;
-            codes.Insert(i + 1, new CodeInstruction(OpCodes.Call, expand));
-            codes.Insert(i + 2, new CodeInstruction(OpCodes.Castclass, field.FieldType));
-            i += 3;
-        }
-
-        return codes;
-    }
-
-    // Non-public constructors are patched only to expand the instance's player arrays after initialization.
-#pragma warning disable S3011
-    private static void PatchConstructorPlayerBounds(Harmony harmony, Type type)
-    {
-        var transpiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(PlayerBounds_Transpiler)));
-        var constructors = type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-        if (constructors.Length == 0)
-            throw new MissingMethodException($"Unable to find a constructor for {type.FullName}.");
-
-        foreach (var constructor in constructors)
-        {
-            harmony.Patch(constructor, transpiler: transpiler);
-            LogVerbose($"Patched constructor player bounds in {constructor.DeclaringType?.FullName}..ctor().");
-        }
-    }
-#pragma warning restore S3011
-
-    // Forge Replay's player entities occupy [0, MaxPlayers); shift enemy entities so their IDs remain disjoint.
-    // Private method discovery is limited to this fixed list of internal entity-ID helpers.
-#pragma warning disable S3011
-    private static void PatchEnemyEntityOffsets(Harmony harmony, Type type)
-    {
-        var transpiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(EnemyEntityOffset_Transpiler)));
-        var methods = new[] { "KeyOf", "Hot", "Mind", "Track", "End", "WriteSpawn", "WriteLook", "WriteMind", "SampleOne" };
-        var candidates = type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
-            .Where(method => methods.Contains(method.Name))
-            .Where(method => method.Name != "Hot"
-                || (method.GetParameters() is [{ ParameterType: var parameterType }] && parameterType == typeof(int)));
-
-        foreach (var method in candidates)
-        {
-            harmony.Patch(method, transpiler: transpiler);
-            LogVerbose($"Patched enemy entity offsets in {method.DeclaringType?.FullName}::{method.Name}().");
-        }
-    }
-#pragma warning restore S3011
-
-    // Generated lambdas can live on private compiler-created nested types, so scan the mod assembly for this owner's generated methods.
-    // Patching is restricted to methods named for the requested owner method; the reflection does not invoke private game logic.
-#pragma warning disable S3011
-    private static void PatchGeneratedPlayerMethods(Harmony harmony, Type ownerType, string outerMethodName)
-    {
-        var boundsTranspiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(GeneratedPlayerBounds_Transpiler)));
-        var arraysTranspiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(GeneratedPlayerArrays_Transpiler)));
-        var staticArraysTranspiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(StaticPlayerArrayAccess_Transpiler)));
-        var generatedMethods = GetTypes(ownerType.Assembly)
-            .SelectMany(type => type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
-            .Where(method => method.Name.Contains($"<{outerMethodName}>", StringComparison.Ordinal));
-
-        foreach (var method in generatedMethods)
-        {
-            harmony.Patch(method, transpiler: boundsTranspiler);
-            harmony.Patch(method, transpiler: arraysTranspiler);
-            harmony.Patch(method, transpiler: staticArraysTranspiler);
-            LogVerbose($"Patched generated player method {method.DeclaringType?.FullName}::{method.Name}().");
-        }
-    }
-#pragma warning restore S3011
-
-    // Iterators whose MoveNext holds try/finally blocks (foreach over another iterator) fail Harmony's transpiler
-    // pipeline with "IL Compile Error"; the IL manipulator path keeps exception blocks intact.
-    private static void PatchGeneratedIteratorIL(Harmony harmony, Type ownerType, string methodName)
-    {
-        var stateMachine = GetTypes(ownerType.Assembly)
-            .FirstOrDefault(type => type.Name.Contains($"<{methodName}>", StringComparison.Ordinal))
-            ?? throw new MissingMethodException($"Unable to find the generated {ownerType.FullName}.{methodName}() iterator.");
-        var iteratorMethod = AccessTools.Method(stateMachine, "MoveNext")
-            ?? throw new MissingMethodException($"Unable to find MoveNext() for the generated {ownerType.FullName}.{methodName}() iterator.");
-
-        try
-        {
-            harmony.Patch(iteratorMethod, ilmanipulator: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(PlayerBounds_Manipulator))));
-            LogVerbose($"Patched {ownerType.FullName}.{methodName}() through the IL manipulator.");
-        }
-        catch (Exception ex)
-        {
-            LogWarning($"Skipping Forge Replay iterator patch for {ownerType.FullName}.{methodName}(): {ex.GetType().Name}: {ex.InnerException?.Message ?? ex.Message}");
-        }
-    }
-
-    private static void PatchMethod(Harmony harmony, Type type, string methodName, string transpilerName)
-    {
-        var method = AccessTools.Method(type, methodName);
-        if (method is null)
-            return;
-
-        harmony.Patch(method, transpiler: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), transpilerName)));
-        LogVerbose($"Applied {transpilerName} to {type.FullName}::{methodName}().");
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> RosterPlayerBounds_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getCapacity = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetRosterPlayerCount));
-        var codes = new List<CodeInstruction>(instructions);
+        var codes = instructions.ToList();
+        var originalCodes = codes.Select(code => new CodeInstruction(code)).ToList();
+        var getMask = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetHostPlayerMask));
         var replacements = 0;
+        for (var i = 0; i < codes.Count - 2; i++)
+        {
+            if (!codes[i].LoadsConstant(15))
+                continue;
 
+            var end = Math.Min(codes.Count, i + 5);
+            if (!codes.Skip(i + 1).Take(end - i - 1).Any(code => code.operand is MethodInfo { Name: "Snapshot" }))
+                continue;
+
+            codes[i].opcode = OpCodes.Call;
+            codes[i].operand = getMask;
+            replacements++;
+        }
+
+        if (replacements != 1)
+        {
+            LogWarning($"Skipping Forge Replay HostSync.HostTick snapshot mask rewrite: found {replacements} candidates (expected 1).");
+            return originalCodes;
+        }
+
+        return codes;
+    }
+
+    [HarmonyWrapSafe]
+    private static IEnumerable<CodeInstruction> HostSlotBounds_Transpiler(IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
+    {
+        var codes = instructions.ToList();
+        var originalCodes = codes.Select(code => new CodeInstruction(code)).ToList();
+        var getLast = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetHostWireLastSlot));
+        var matches = 0;
         for (var i = 0; i < codes.Count - 1; i++)
         {
-            if (codes[i].opcode != OpCodes.Ldc_I4_4 || !IsCompareOrBranch(codes[i + 1].opcode))
+            if (!codes[i].LoadsConstant(3) || !IsUpperBoundBranch(codes[i + 1].opcode))
+                continue;
+
+            // HostSync.Hit(enemy, kind, slot, ...) also range-checks `kind` (0..3, not a slot); only its slot argument (arg 2) widens.
+            if (__originalMethod.Name == "Hit" && (i == 0 || !codes[i - 1].IsLdarg(2)))
+                continue;
+
+            codes[i].opcode = OpCodes.Call;
+            codes[i].operand = getLast;
+            matches++;
+        }
+
+        var expected = __originalMethod.Name switch
+        {
+            "Hurt" or SUPPLY => 2,
+            "Hit" or "Pack" or "Ray" => 1,
+            _ => -1
+        };
+        if (matches != expected)
+        {
+            LogWarning($"Skipping Forge Replay HostSync.{__originalMethod.Name} slot-bound rewrite: found {matches} comparisons (expected {expected}).");
+            return originalCodes;
+        }
+
+        return codes;
+    }
+
+    [HarmonyWrapSafe]
+    private static IEnumerable<CodeInstruction> HostWakeSlot_Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var codes = instructions.ToList();
+        var originalCodes = codes.Select(code => new CodeInstruction(code)).ToList();
+        // HostSync.Wake clamps `player`, which is slot + 1 (0 = none), so the ceiling is the slot count, not the last slot.
+        var getCount = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetHostWireSlotCount));
+        var replacements = 0;
+        for (var i = 0; i < codes.Count - 1; i++)
+        {
+            if (!codes[i].LoadsConstant(4)
+                || !codes.Skip(i + 1).Take(4).Any(code => code.operand is MethodInfo { Name: "Clamp" }))
+                continue;
+
+            codes[i].opcode = OpCodes.Call;
+            codes[i].operand = getCount;
+            replacements++;
+        }
+
+        if (replacements != 1)
+        {
+            LogWarning($"Skipping Forge Replay HostSync.Wake slot-bound rewrite: found {replacements} candidates (expected 1).");
+            return originalCodes;
+        }
+
+        return codes;
+    }
+
+    private static int ReplaceHostPlayerLoopBounds(List<CodeInstruction> codes)
+    {
+        var getCapacity = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetHostPlayerCount));
+        var replacements = 0;
+        for (var i = 0; i < codes.Count - 1; i++)
+        {
+            if (!codes[i].LoadsConstant(4) || !IsLessThanBranch(codes[i + 1].opcode))
                 continue;
 
             codes[i].opcode = OpCodes.Call;
@@ -858,420 +745,36 @@ public class ForgeReplayPatch : IModCompatibilityPatch
             replacements++;
         }
 
-        if (replacements == 0)
-            LogVerbose("No hardcoded four-player comparison found in ReplayScreen.Roster().");
-
-        return codes;
+        return replacements;
     }
 
-    private static int GetRosterPlayerCount()
+    private static int ReplaceHostMask(List<CodeInstruction> codes, int oldMask, string getterName) =>
+        ReplaceHostMask(codes, oldMask, AccessTools.Method(typeof(ForgeReplayPatch), getterName));
+
+    private static int ReplaceHostMask(List<CodeInstruction> codes, int oldMask, MethodInfo? getter)
     {
-        var instance = Instance;
-        var capacity = (int)PluginConfig.MaxPlayers;
-        foreach (var field in instance._rosterPlayerArrays)
-        {
-            var array = ExpandStaticPlayerArray(field);
-            capacity = Math.Min(capacity, array.GetLength(0));
-        }
-
-        if (capacity < PluginConfig.MaxPlayers && !instance._rosterCapacityWarningLogged)
-        {
-            LogWarning($"Forge Replay roster arrays are only expanded to {capacity} of {PluginConfig.MaxPlayers} configured player slots.");
-            instance._rosterCapacityWarningLogged = true;
-        }
-
-        return capacity;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerBounds_Transpiler(IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
         var replacements = 0;
-
         for (var i = 0; i < codes.Count - 1; i++)
         {
-            if (codes[i].opcode != OpCodes.Ldc_I4_4)
-                continue;
-
-            // skip conv.i8/conv.u8 etc. (ulong comparisons like `num2 > 4` in RunSummary.Decode)
-            var next = i + 1;
-            while (next < codes.Count && IsConv(codes[next].opcode))
-                next++;
-
-            if (next >= codes.Count || !IsCompareOrBranch(codes[next].opcode))
+            if (!codes[i].LoadsConstant(oldMask) || codes[i + 1].opcode != OpCodes.And)
                 continue;
 
             codes[i].opcode = OpCodes.Call;
-            codes[i].operand = getMax;
+            codes[i].operand = getter;
             replacements++;
         }
 
-        if (replacements == 0)
-            LogVerbose($"No hardcoded four-player comparison found in {__originalMethod.DeclaringType?.FullName}::{__originalMethod.Name}().");
-
-        return codes;
+        return replacements;
     }
 
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> GeneratedPlayerBounds_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode == OpCodes.Ldc_I4_4 && IsCompareOrBranch(codes[i + 1].opcode))
-            {
-                codes[i].opcode = OpCodes.Call;
-                codes[i].operand = getMax;
-            }
-        }
+    private static bool IsLessThanBranch(OpCode opcode) => opcode == OpCodes.Clt || opcode == OpCodes.Clt_Un
+        || opcode == OpCodes.Blt || opcode == OpCodes.Blt_S || opcode == OpCodes.Blt_Un || opcode == OpCodes.Blt_Un_S;
 
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> GeneratedPlayerArrays_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode == OpCodes.Ldc_I4_4
-                && codes[i + 1].opcode == OpCodes.Newarr
-                && codes[i + 1].operand is Type elementType
-                && elementType.Name == "StatCell")
-            {
-                codes[i].opcode = OpCodes.Call;
-                codes[i].operand = getMax;
-            }
-        }
-
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerRange_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        var matches = new List<int>();
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode == OpCodes.Ldc_I4_4
-                && codes[i + 1].operand is MethodInfo method
-                && method.Name == "Range"
-                && method.DeclaringType == typeof(Enumerable))
-                matches.Add(i);
-        }
-
-        if (matches.Count != 1)
-            throw new InvalidOperationException($"Expected one four-slot Enumerable.Range() in Forge Replay rating cache, found {matches.Count}.");
-
-        codes[matches[0]].opcode = OpCodes.Call;
-        codes[matches[0]].operand = getMax;
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerRangeAny_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode == OpCodes.Ldc_I4_4
-                && codes[i + 1].operand is MethodInfo { Name: "Range" } method
-                && method.DeclaringType == typeof(Enumerable))
-            {
-                codes[i].opcode = OpCodes.Call;
-                codes[i].operand = getMax;
-            }
-        }
-
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerLocalArrays_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        var replacements = 0;
-
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode != OpCodes.Ldc_I4_4 || codes[i + 1].opcode != OpCodes.Newarr)
-                continue;
-
-            if (codes[i + 1].operand is not Type elementType
-                || (elementType != typeof(bool) && elementType != typeof(uint)))
-                continue;
-
-            codes[i].opcode = OpCodes.Call;
-            codes[i].operand = getMax;
-            replacements++;
-        }
-
-        if (replacements != 2)
-            throw new InvalidOperationException($"Expected two player-indexed local arrays in Forge Replay.Mark(), found {replacements}.");
-
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerRatingLayout_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var getGaps = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetRatingCardGaps));
-        var codes = new List<CodeInstruction>(instructions);
-        var cardCount = new List<int>();
-        var gaps = new List<int>();
-
-        for (var i = 0; i < codes.Count; i++)
-        {
-            if (codes[i].opcode != OpCodes.Ldc_R4 || codes[i].operand is not float value)
-                continue;
-
-            if (value is > 3.99f and < 4.01f)
-                cardCount.Add(i);
-            else if (value is > 41.99f and < 42.01f)
-                gaps.Add(i);
-        }
-
-        if (cardCount.Count != 1 || gaps.Count != 1)
-            throw new InvalidOperationException($"Unexpected ReplayScreen.RatingLayout() shape: {cardCount.Count} card counts, {gaps.Count} gap totals (expected 1/1).");
-
-        codes[gaps[0]].opcode = OpCodes.Call;
-        codes[gaps[0]].operand = getGaps;
-
-        codes[cardCount[0]].opcode = OpCodes.Call;
-        codes[cardCount[0]].operand = getMax;
-        codes.Insert(cardCount[0] + 1, new CodeInstruction(OpCodes.Conv_R4));
-        return codes;
-    }
-
-    private static float GetRatingCardGaps() => (PluginConfig.MaxPlayers - 1) * 14f;
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerArrayAlloc_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        var matches = new List<int>();
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode == OpCodes.Ldc_I4_4 && codes[i + 1].opcode == OpCodes.Newarr)
-                matches.Add(i);
-        }
-
-        if (matches.Count != 1)
-            throw new InvalidOperationException($"Expected one four-slot player array in Forge Replay.Highlights.Pick(), found {matches.Count}.");
-
-        codes[matches[0]].opcode = OpCodes.Call;
-        codes[matches[0]].operand = getMax;
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerMatrix_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        var matches = new List<int>();
-
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode == OpCodes.Ldc_I4_4
-                && codes[i + 1].opcode == OpCodes.Newobj
-                && codes[i + 1].operand is ConstructorInfo constructor
-                && constructor.DeclaringType?.IsArray == true
-                && constructor.DeclaringType.GetArrayRank() == 2
-                && constructor.DeclaringType.GetElementType()?.Name == "StatCell")
-                matches.Add(i);
-        }
-
-        if (matches.Count != 1)
-            throw new InvalidOperationException($"Expected one player-sized StatCell matrix in Forge Replay.Statistics(), found {matches.Count}.");
-
-        codes[matches[0]].opcode = OpCodes.Call;
-        codes[matches[0]].operand = getMax;
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> PlayerMatrixAllocations_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-
-        for (var i = 0; i < codes.Count - 2; i++)
-        {
-            if (codes[i].opcode != OpCodes.Ldc_I4_4
-                || codes[i + 2].opcode != OpCodes.Newobj
-                || codes[i + 2].operand is not ConstructorInfo { DeclaringType: { IsArray: true } arrayType }
-                || arrayType.GetArrayRank() != 2)
-                continue;
-
-            // first dimension is always the player slot
-            codes[i].opcode = OpCodes.Call;
-            codes[i].operand = getMax;
-
-            // square player x player matrices (FriendlyDamage[4, 4])
-            if (codes[i + 1].opcode == OpCodes.Ldc_I4_4)
-            {
-                codes[i + 1].opcode = OpCodes.Call;
-                codes[i + 1].operand = getMax;
-            }
-        }
-
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> EnemyEntityOffset_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        for (var i = 0; i < codes.Count; i++)
-        {
-            if (codes[i].opcode != OpCodes.Ldc_I4_4)
-                continue;
-
-            // "Fields.Position + 4" is a byte offset to the Y component, not a player count.
-            if (i + 1 < codes.Count && codes[i + 1].opcode == OpCodes.Add)
-                continue;
-
-            codes[i].opcode = OpCodes.Call;
-            codes[i].operand = getMax;
-        }
-
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> SlotMask_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var codes = new List<CodeInstruction>(instructions);
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode != OpCodes.Ldc_I4_3 || codes[i + 1].opcode != OpCodes.And)
-                continue;
-
-            codes[i].opcode = OpCodes.Nop;
-            codes[i].operand = null;
-            codes[i + 1].opcode = OpCodes.Nop;
-            codes[i + 1].operand = null;
-        }
-
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static IEnumerable<CodeInstruction> NewPlayerStatsArray_Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
-        var codes = new List<CodeInstruction>(instructions);
-        var matches = new List<int>();
-
-        for (var i = 0; i < codes.Count - 1; i++)
-        {
-            if (codes[i].opcode == OpCodes.Ldc_I4_4 && codes[i + 1].opcode == OpCodes.Newarr)
-                matches.Add(i);
-        }
-
-        if (matches.Count != 1)
-            throw new InvalidOperationException($"Expected exactly 1 PlayerStats[4] allocation in StatsClock.Advance(), found {matches.Count}.");
-
-        var target = codes[matches[0]];
-        target.opcode = OpCodes.Call;
-        target.operand = getMax;
-
-        var fill = AccessTools.Method(typeof(ForgeReplayPatch), nameof(StatsClock_Advance_Postfix));
-        for (var i = 0; i < codes.Count; i++)
-        {
-            if (codes[i].operand is MethodInfo { Name: "set_Players" })
-            {
-                codes.Insert(i + 1, new CodeInstruction(OpCodes.Ldarg_0));
-                codes.Insert(i + 2, new CodeInstruction(OpCodes.Call, fill));
-                break;
-            }
-        }
-
-        return codes;
-    }
-
-    [HarmonyWrapSafe]
-    private static void StatsClock_Advance_Postfix(object __instance)
-    {
-        var playersProperty = AccessTools.Property(__instance.GetType(), "Players");
-        if (playersProperty?.GetValue(__instance) is not Array players)
-            return;
-
-        var playerStatsType = players.GetType().GetElementType()!;
-        for (var slot = 0; slot < players.Length; slot++)
-        {
-            if (players.GetValue(slot) is null)
-                players.SetValue(Activator.CreateInstance(playerStatsType, nonPublic: true), slot);
-        }
-    }
-
-    private static bool IsBodyStateField(FieldInfo field) =>
-    field.DeclaringType?.Name == "BodyRecorder" && field.Name is "Last" or "LastTime";
-
-    private static bool IsPlayerArrayField(FieldInfo field) =>
-        IsPlayerField(field.Name) || IsBodyStateField(field);
-
-    private static int GetBodyStateLength() => PluginConfig.MaxPlayers * 9;
-    private static int PlayerArrayLength(FieldInfo field) =>
-        IsBodyStateField(field) ? PluginConfig.MaxPlayers * 9 : PlayerArrayLength(field.Name);
-
-    private static int PlayerArrayLength(string fieldName) => fieldName switch
-    {
-        "LastStatus" => PluginConfig.MaxPlayers * 7,
-        "ChatLabels" => PluginConfig.MaxPlayers + 1,
-        _ => PluginConfig.MaxPlayers
-    };
-
-    private static int GetPlayerStatusLength() => PluginConfig.MaxPlayers * 7;
-
-    private static Exception? DirectorChoose_Finalizer(Exception? __exception, int current, ref int __result)
-    {
-        if (__exception is null)
-            return null;
-
-        __result = current;
-        return null;
-    }
-
-    private static void InitializeExpandedArrayElements(Array array)
-    {
-        var elementType = array.GetType().GetElementType();
-        if (elementType?.Name != "PlayerStats"
-            && elementType?.Name != "Series"
-            && elementType?.Name != "RadarChart"
-            && !(elementType?.IsGenericType == true
-                && elementType.GetGenericTypeDefinition().Name is "Shown`1" or "List`1"))
-            return;
-
-        for (var slot = 0; slot < array.Length; slot++)
-        {
-            if (array.GetValue(slot) is null)
-                array.SetValue(Activator.CreateInstance(elementType, nonPublic: true), slot);
-        }
-    }
-
-    private static bool IsConv(OpCode op) =>
-        op == OpCodes.Conv_I8 || op == OpCodes.Conv_U8 || op == OpCodes.Conv_I ||
-        op == OpCodes.Conv_U || op == OpCodes.Conv_I4 || op == OpCodes.Conv_U4;
-
-    private static bool IsCompareOrBranch(OpCode opcode) => opcode == OpCodes.Clt || opcode == OpCodes.Clt_Un
-        || opcode == OpCodes.Cgt || opcode == OpCodes.Cgt_Un
-        || opcode == OpCodes.Blt || opcode == OpCodes.Blt_S || opcode == OpCodes.Blt_Un || opcode == OpCodes.Blt_Un_S
-        || opcode == OpCodes.Bge || opcode == OpCodes.Bge_S || opcode == OpCodes.Bge_Un || opcode == OpCodes.Bge_Un_S
-        || opcode == OpCodes.Ble || opcode == OpCodes.Ble_S || opcode == OpCodes.Ble_Un || opcode == OpCodes.Ble_Un_S
+    private static bool IsGreaterThanBranch(OpCode opcode) => opcode == OpCodes.Cgt || opcode == OpCodes.Cgt_Un
         || opcode == OpCodes.Bgt || opcode == OpCodes.Bgt_S || opcode == OpCodes.Bgt_Un || opcode == OpCodes.Bgt_Un_S;
+
+    private static bool IsUpperBoundBranch(OpCode opcode) => IsGreaterThanBranch(opcode)
+        || opcode == OpCodes.Ble || opcode == OpCodes.Ble_S || opcode == OpCodes.Ble_Un || opcode == OpCodes.Ble_Un_S;
 
     private const int CardsPerPage = 4;
     private static MethodInfo? _followGetter;
@@ -1284,18 +787,6 @@ public class ForgeReplayPatch : IModCompatibilityPatch
     {
         _followGetter = AccessTools.PropertyGetter(replayer, "Follow");
         _inRecordingField = AccessTools.Field(replayScreen, "InRecording");
-    }
-
-    private static void PatchMethodSafe(Harmony harmony, Type type, string methodName, string transpilerName)
-    {
-        try
-        {
-            PatchMethod(harmony, type, methodName, transpilerName);
-        }
-        catch (Exception ex)
-        {
-            LogWarning($"Skipping Forge Replay patch for {type.FullName}::{methodName}(): {ex.InnerException?.Message ?? ex.Message}");
-        }
     }
 
     private static void RefreshCardPage()
@@ -1443,20 +934,6 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         throw new InvalidOperationException("RunReport.DownsOf() long[4] allocation not found.");
     }
 
-    // Diagnostic: Analysis.Run swallows report failures into ReportFailure; surface them.
-    // The known third-party result property is read only to report a string; no unrelated members are invoked or changed.
-#pragma warning disable S3011
-    private static void LogReportFailure_Postfix(object __result)
-    {
-        var failure = __result?.GetType()
-            .GetProperty("ReportFailure", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-            ?.GetValue(__result) as string;
-
-        if (!string.IsNullOrEmpty(failure))
-            LogWarning($"Forge Replay run report failed: {failure}");
-    }
-#pragma warning restore S3011
-
     private static void FillWithMinusOne(long[] array) => Array.Fill(array, -1L);
 
     private static void PatchSpawnEnemyFinalizer(Harmony harmony)
@@ -1469,7 +946,7 @@ public class ForgeReplayPatch : IModCompatibilityPatch
         try
         {
             harmony.Patch(spawn, finalizer: new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(SpawnEnemy_Finalizer))));
-            LogVerbose("Patched EnemyAllocator::SpawnEnemy() finalizer.");
+            CompatibilityPatchLog.Verbose(nameof(ForgeReplayPatch), $"Patched EnemyAllocator::SpawnEnemy() finalizer.");
         }
         catch (Exception ex)
         {
@@ -1480,70 +957,21 @@ public class ForgeReplayPatch : IModCompatibilityPatch
     private static Exception? SpawnEnemy_Finalizer(Exception? __exception)
         => __exception is not null && __exception.ToString().Contains("TumorShadowFix", StringComparison.Ordinal) ? null : __exception;
 
-    // ------------------------------------------------------------------------------------------------
-    // Optional extras (Forge Replay 1.0.3). Every step is wrapped, so a failure only skips that step.
-    // ------------------------------------------------------------------------------------------------
-    private static void PatchOptionalExtras(Harmony harmony, Assembly assembly)
-    {
-        Optional("stackalloc player spans", () =>
-        {
-            PatchMethodSafe(harmony, ReflectionUtil.GetRequiredTypeByName("Director", assembly), "Choose", nameof(StackallocPlayerSpan_Transpiler));
-            PatchMethodSafe(harmony, ReflectionUtil.GetRequiredTypeByName("HitMatch", assembly), "Match", nameof(StackallocPlayerSpan_Transpiler));
-        });
-
-        Optional("Analysis loops / slot guards", () =>
-        {
-            var analysis = ReflectionUtil.GetRequiredTypeByName("Analysis", assembly);
-            foreach (var name in new[] { "Take", "Wiped", "Rescued", "NearestPlayer" })
-                PatchPlayerBounds(harmony, analysis, name);
-            PatchMethodSafe(harmony, analysis, "EstimateStruck", nameof(SlotUpperBound_Transpiler));
-            PatchSlotMasks(harmony, analysis, "EstimateShot");
-            // NOTE: Analysis.Run intentionally NOT given SlotUpperBound - it caused "IL Compile Error" in testing.
-        });
-
-        Optional("ClientInference loops / slot guards", () =>
-        {
-            var inference = ReflectionUtil.GetRequiredTypeByName("ClientInference", assembly);
-            foreach (var name in new[] { "Woke", "Reviver", "Retracted" })
-                PatchPlayerBounds(harmony, inference, name);
-            PatchPlayerBoundsAllOverloads(harmony, inference, "Settle"); // Settle(Drop) / Settle(Wakeup) are overloaded
-            PatchSlotMasks(harmony, inference, "Take");
-            PatchMethodSafe(harmony, inference, "Take", nameof(SlotUpperBound_Transpiler));
-            PatchMethodSafe(harmony, inference, "Retracted", nameof(SlotUpperBound_Transpiler));
-        });
-
-        Optional("director result >= 4", () =>
-            PatchPlayerBounds(harmony, ReflectionUtil.GetRequiredTypeByName("ReplayScreen", assembly), "Tick"));
-
-        Optional("spectate / first-person slot masks", () =>
-        {
-            PatchSlotMasks(harmony, ReflectionUtil.GetRequiredTypeByName("Puppeteer", assembly), "SyncPlayers");
-            var firstPerson = ReflectionUtil.GetRequiredTypeByName("FirstPerson", assembly);
-            foreach (var name in new[] { "Frame", "Sway", "Keep", "Event", "Charge" })
-                PatchSlotMasks(harmony, firstPerson, name);
-        });
-    }
-
-    private static void Optional(string label, Action step)
-    {
-        try
-        {
-            step();
-        }
-        catch (Exception ex)
-        {
-            LogWarning($"Skipping optional patch '{label}': {ex.GetType().Name}: {ex.InnerException?.Message ?? ex.Message}");
-        }
-    }
-
     private static void PatchPlayerBoundsAllOverloads(Harmony harmony, Type type, string methodName)
     {
         var transpiler = new HarmonyMethod(AccessTools.Method(typeof(ForgeReplayPatch), nameof(PlayerBounds_Transpiler)));
         var found = 0;
         foreach (var method in AccessTools.GetDeclaredMethods(type).Where(m => m.Name == methodName))
         {
-            harmony.Patch(method, transpiler: transpiler);
-            found++;
+            try
+            {
+                harmony.Patch(method, transpiler: transpiler);
+                found++;
+            }
+            catch (Exception ex)
+            {
+                LogWarning($"Skipping Forge Replay PlayerBounds patch for {type.FullName}::{methodName}(): {ex.InnerException?.Message ?? ex.Message}");
+            }
         }
 
         if (found == 0)
@@ -1582,6 +1010,30 @@ public class ForgeReplayPatch : IModCompatibilityPatch
 
         if (found != 1)
             throw new InvalidOperationException($"Expected one stackalloc player span, found {found}.");
+
+        return codes;
+    }
+
+    // Director.Choose scans enemy entities with `for (j = 4; j < 4096; j++)`. Enemy entities start after the player block, so the start must follow MaxPlayers.
+    [HarmonyWrapSafe]
+    private static IEnumerable<CodeInstruction> EnemyLoopStart_Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var getMax = AccessTools.Method(typeof(ForgeReplayPatch), nameof(GetMaxPlayers));
+        var codes = new List<CodeInstruction>(instructions);
+        var found = 0;
+
+        for (var i = 0; i < codes.Count - 1; i++)
+        {
+            if (codes[i].opcode != OpCodes.Ldc_I4_4 || codes[i + 1].opcode.Name?.StartsWith("stloc", StringComparison.Ordinal) != true)
+                continue;
+
+            codes[i].opcode = OpCodes.Call;
+            codes[i].operand = getMax;
+            found++;
+        }
+
+        if (found != 1)
+            throw new InvalidOperationException($"Expected one enemy-loop start (j = 4) in Director.Choose(), found {found}.");
 
         return codes;
     }

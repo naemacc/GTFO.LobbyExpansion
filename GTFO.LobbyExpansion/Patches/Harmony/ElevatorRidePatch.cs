@@ -9,7 +9,7 @@ namespace GTFO.LobbyExpansion.Patches.Harmony;
 [HarmonyPatch(typeof(ElevatorRide))]
 public static class ElevatorRidePatch
 {
-    // Why do the empty return true prefixes exist? Catching exceptions to not cause infinite drop-in bug.
+    // Return true prefixes prevent exceptions from breaking drop-in.
 
     [HarmonyPatch(nameof(ElevatorRide.StartPreReleaseSequence))]
     [HarmonyPrefix]

@@ -39,7 +39,7 @@ public static class CM_PageExpeditionSuccessPatch
                 var transform = __instance.m_playerReports[i % 4].transform;
                 __instance.m_playerReports[i].transform.position = transform.position;
 
-                // Ensure extended slots have the appropriate parent as well (if (i < this.m_playerReportAligns.Length) will cause them not to)
+                // Match the vanilla parent for expanded slots.
                 __instance.m_playerReports[i].transform.parent = transform.parent;
             }
 

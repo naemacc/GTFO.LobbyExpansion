@@ -12,6 +12,7 @@ namespace GTFO.LobbyExpansion.Compatibility;
 public class ChatterRebornPatch : IModCompatibilityPatch
 {
     public const string PluginGuid = "CHTR";
+    private const bool VerboseLogging = false;
 
     public static ChatterRebornPatch Instance { get; } = new();
 
@@ -47,6 +48,8 @@ public class ChatterRebornPatch : IModCompatibilityPatch
 
     public void Apply(Harmony harmony)
     {
+        CompatibilityPatchLog.Register(nameof(ChatterRebornPatch), static () => VerboseLogging);
+
         try
         {
             var pluginInstance = BepInExUtil.GetPluginInstance(PluginGuid);
@@ -61,7 +64,7 @@ public class ChatterRebornPatch : IModCompatibilityPatch
             ResolveMembers();
             ApplyPatches(harmony);
 
-            L.Debug($"Applied patches in {nameof(ChatterRebornPatch)}.");
+            CompatibilityPatchLog.Verbose(nameof(ChatterRebornPatch), $"Applied compatibility patches.");
         }
         catch (Exception ex)
         {
@@ -101,7 +104,7 @@ public class ChatterRebornPatch : IModCompatibilityPatch
                 _m_detectedPlayers!.SetValue(enemy, new bool[PluginConfig.MaxPlayers]);
             }
             if (existing.Length > 0)
-                L.Debug($"{nameof(ChatterRebornPatch)}: re-sized arrays on {existing.Length} pre-existing EnemyDramaBehavior instance(s).");
+                CompatibilityPatchLog.Verbose(nameof(ChatterRebornPatch), $"Resized player visibility and detection arrays on {existing.Length} pre-existing EnemyDramaBehavior instance(s) to {PluginConfig.MaxPlayers} slots.");
         }
         catch (Exception ex)
         {
@@ -185,6 +188,7 @@ public class ChatterRebornPatch : IModCompatibilityPatch
 
         var transpiler = new HarmonyMethod(AccessTools.Method(typeof(ChatterRebornPatch), transpilerName));
         harmony.Patch(original, transpiler: transpiler);
+        CompatibilityPatchLog.Verbose(nameof(ChatterRebornPatch), $"Applied {transpilerName} to {targetType?.FullName}::{methodName}().");
     }
 
     // Patched manually since we don't have compile-time references to ChatterReborn's types.
@@ -197,6 +201,7 @@ public class ChatterRebornPatch : IModCompatibilityPatch
         var postfixMethod = postfix is null ? null : new HarmonyMethod(AccessTools.Method(typeof(ChatterRebornPatch), postfix));
 
         harmony.Patch(original, prefix: prefixMethod, postfix: postfixMethod);
+        CompatibilityPatchLog.Verbose(nameof(ChatterRebornPatch), $"Patched {targetType?.FullName}::{methodName}() (prefix: {prefix ?? "none"}, postfix: {postfix ?? "none"}).");
     }
 
     private void ExpandDramaChatterManager(object dramaChatterManagerInstance)
@@ -204,12 +209,14 @@ public class ChatterRebornPatch : IModCompatibilityPatch
         var expandedChatterMachineArray = Array.CreateInstance(_dramaChatterMachineType!, PluginConfig.MaxPlayers);
         _playerDramaMachinesProperty!.SetValue(dramaChatterManagerInstance, expandedChatterMachineArray);
         _allowParticipationField!.SetValue(dramaChatterManagerInstance, new bool[PluginConfig.MaxPlayers]);
+        CompatibilityPatchLog.Verbose(nameof(ChatterRebornPatch), $"Expanded DramaChatterManager player arrays to {PluginConfig.MaxPlayers} slots.");
     }
 
     private void ExpandEnemyDetectionManager(object detectionManagerInstance)
     {
         _m_enemyScoresField!.SetValue(detectionManagerInstance, new float[PluginConfig.MaxPlayers]);
         _m_enemyVisibilitesField!.SetValue(detectionManagerInstance, new int[PluginConfig.MaxPlayers]);
+        CompatibilityPatchLog.Verbose(nameof(ChatterRebornPatch), $"Expanded EnemyDetectionManager player arrays to {PluginConfig.MaxPlayers} slots.");
     }
 
     // Runs immediately after ChatterReborn's own DramaChatterManager.Setup(), whenever that
@@ -246,12 +253,11 @@ public class ChatterRebornPatch : IModCompatibilityPatch
 
         Instance._m_playerVisiblityField!.SetValue(__instance, new float[PluginConfig.MaxPlayers]);
         Instance._m_detectedPlayers!.SetValue(__instance, new bool[PluginConfig.MaxPlayers]);
+        CompatibilityPatchLog.Verbose(nameof(ChatterRebornPatch), $"Initialized player visibility and detection arrays on {__instance.GetType().FullName} with {PluginConfig.MaxPlayers} slots.");
     }
 
-    /// Replaces the hardcoded "for (int i = 0; i < 4; i++)" found in
-    /// EnemyDramaBehavior.DisableEnemyDramaBehavior() in the decompiled ChatterReborn source.
-    /// With arrays now sized to MaxPlayers this no longer throws, but the hardcoded loop would
-    /// silently skip cleanup for player slots 4+, leaving stale detection/aggro scores behind.
+    /// Expands the hardcoded loop in EnemyDramaBehavior.DisableEnemyDramaBehavior().
+    /// Otherwise, slots 4+ are left with stale detection and aggro state.
     [HarmonyWrapSafe]
     private static bool DisableEnemyDramaBehavior_Prefix(object __instance)
     {
@@ -295,19 +301,9 @@ public class ChatterRebornPatch : IModCompatibilityPatch
         return false; // Skip the original's hardcoded-to-4 execution entirely.
     }
 
-    /// DRAMA_Chatter_Base.OnOrderBackToBioScanPrisoner() allocates `bool[] array = new bool[4]`
-    /// and indexes it by PlayerAgent.CharacterID (`array[val4.CharacterID] = true`), which throws
-    /// IndexOutOfRangeException for any player whose CharacterID is 4 or higher - i.e. any 5th+
-    /// player, in this dialogue path specifically (triggered when telling a straggler to get back
-    /// to a bioscan in progress). Unlike the other arrays here, this one is a local variable
-    /// declared inside the method body rather than a field set up in Setup()/Awake(), so there's
-    /// nothing to resize after the fact with a prefix/postfix - the fix has to happen at the IL
-    /// level. This transpiler replaces ONLY the `ldc.i4.4` immediately followed by `newarr` (the
-    /// exact shape of `new bool[4]`), not every `ldc.i4.4` in the method - a blind opcode-only
-    /// replace risks corrupting an unrelated constant elsewhere that happens to also compile to
-    /// ldc.i4.4 (an enum argument, for instance), which caused a real regression in ModListPatch
-    /// for exactly this reason. Throws if the pattern isn't found exactly once rather than
-    /// silently guessing wrong.
+    /// Replaces the local `new bool[4]` allocation in
+    /// DRAMA_Chatter_Base.OnOrderBackToBioScanPrisoner() with MaxPlayers. The membership array
+    /// continues to use CharacterID consistently with the surrounding checks.
     [HarmonyWrapSafe]
     private static IEnumerable<CodeInstruction> OnOrderBackToBioScanPrisoner_Transpiler(IEnumerable<CodeInstruction> instructions)
     {
@@ -328,14 +324,8 @@ public class ChatterRebornPatch : IModCompatibilityPatch
                 "ChatterReborn's compiled IL may have changed - refusing to guess which constant is the array size.");
         }
 
-        // Mutate the existing CodeInstruction object in place rather than replacing it - even
-        // with .labels/.blocks copied across, replacing the object changes its identity, and
-        // HarmonyX's bake step can track jump targets by that identity rather than purely by
-        // the .labels field contents. Keeping the same object is the textbook-correct pattern
-        // specifically to avoid "Bad label content in ILGenerator" when the replaced
-        // instruction happens to be a branch target - which is exactly what was happening here
-        // (ChatterReborn is a Debug build; the `ldc.i4.4` before `newarr` in
-        // OnOrderBackToBioScanPrisoner() turned out to be one).
+        // Mutate the existing instruction so branch labels and blocks keep their targets.
+        // Replacing this instruction can trigger HarmonyX's "Bad label content" IL error.
         var target = codes[matchIndices[0]];
         target.opcode = OpCodes.Call;
         target.operand = getMaxPlayers;

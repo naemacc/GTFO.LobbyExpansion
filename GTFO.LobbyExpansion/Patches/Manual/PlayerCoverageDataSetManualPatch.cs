@@ -16,8 +16,7 @@ public class PlayerCoverageDataSet_NodeManualPatch : ManualPatch
         Patches.AddRange([
             new Patch
             {
-                // TODO: This HAS TO be in a separate ManualPatch since it needs to run twice, and if we do it in the same patch it's going to patch the same address... Maybe we rework it?
-                // TODO: This pattern matches both PlayerCoverageDataSet_Node$$.ctor and PlayerCoverageDataSet_Portal$$.ctor, but this is fine for now since we want to patch both anyway?...
+                // TODO: Keep this separate: it runs for both Node and Portal constructors and patches the same pattern twice.
                 // for (int i = 0; i < 4; i++)
                 /*
                  * (PlayerCoverageDataSet_Node$$.ctor)
@@ -88,8 +87,7 @@ public class PlayerCoverageDataSet_PortalManualPatch : ManualPatch
         Patches.AddRange([
             new Patch
             {
-                // TODO: This HAS TO be in a separate ManualPatch since it needs to run twice, and if we do it in the same patch it's going to patch the same address... Maybe we rework it?
-                // TODO: This pattern matches both PlayerCoverageDataSet_Node$$.ctor and PlayerCoverageDataSet_Portal$$.ctor, but this is fine for now since we want to patch both anyway?...
+                // TODO: Keep this separate: it runs for both Node and Portal constructors and patches the same pattern twice.
                 // for (int i = 0; i < 4; i++)
                 /*
                  * (PlayerCoverageDataSet_Portal$$.ctor)

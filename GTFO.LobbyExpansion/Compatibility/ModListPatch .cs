@@ -16,34 +16,15 @@ namespace GTFO.LobbyExpansion.Compatibility;
 #pragma warning disable S3011 // Reflection on the third-party ModList/LocaliaCore internals is the whole point of this patch.
 
 /**
- * ModList (Localia.ModList) draws a "MOD: ..." label on every lobby bar and a popup with the mod
- * list of a player. This patch does two jobs:
- *
- * 1) LOBBY EXPANSION (unchanged from before)
- *    UI_ModButtons / GenerateLobbyButtons / ClearButtonText are hardcoded to 4 players, so the
- *    array is resized and the loop bound is swapped for MaxPlayers via transpiler.
- *
- * 2) HOST COMPARE + LIVE LATENCY (replaces the old ConflictModListPatch / ConflictModList)
- *    - LocaliaCore only syncs plugin GUIDs (no versions). We piggy-back the versions on the same
- *      list as extra entries: "~v~<guid>|<version>". They are appended to the outgoing buffers
- *      in API.onLoadedModList() and stripped again in API.onGotModList(), so:
- *        * LocaliaCore's own API (has_Install_Plugin, Get_ModList, ...) never sees them,
- *        * peers WITHOUT this patch stay fully compatible (they just see a few extra grey rows
- *          in their popup and cannot do version compares).
- *    - Every player is compared against the HOST's list:
- *        * different version -> flagged
- *        * host has it, player doesn't -> MISSING
- *        * player has it, host doesn't -> EXTRA
- *      A flagged player's label becomes red "MOD: UNSYNCED (n)". In their popup the flagged
- *      rows are red and sorted on top, followed by the normal rows (now with versions).
- *      If either side didn't send versions (unpatched peer), only GUID presence is compared.
- *    - The label (incl. latency) is refreshed every RefreshIntervalSeconds while the loadout page
- *      is open. Vanilla ModList only refreshed it when the lobby bars happened to update, and
- *      additionally read the ping with the lobby BAR index instead of the player SLOT index.
+ * ModList (Localia.ModList) expands the four-player lobby UI and adds host-based mod/latency
+ * checks. Versions are piggy-backed on LocaliaCore's GUID list as "~v~<guid>|<version>" entries;
+ * unpatched peers ignore them and remain compatible. The host comparison reports mismatched,
+ * missing, and extra mods, while the lobby label and popup refresh at 0.5-second intervals.
  */
 public class ModListPatch : IModCompatibilityPatch
 {
     public const string PluginGuid = "Localia.ModList";
+    private const bool VerboseLogging = false;
     private const string CorePluginGuid = "Localia.LocaliaCore";
 
     // Prefix for the version entries piggy-backed on LocaliaCore's mod list. No ';' and no '@' (see above).
@@ -65,6 +46,7 @@ public class ModListPatch : IModCompatibilityPatch
 
     // slot index -> (plugin guid -> version). Cleared together with LocaliaCore's own slot state.
     private static readonly Dictionary<int, Dictionary<string, string>> SlotVersions = [];
+    private static readonly Dictionary<int, string> LastStatusTexts = [];
 
     private static float _nextRefresh;
     private static string? _lastError;
@@ -110,6 +92,8 @@ public class ModListPatch : IModCompatibilityPatch
 
     public void Apply(Harmony harmony)
     {
+        CompatibilityPatchLog.Register(nameof(ModListPatch), static () => VerboseLogging);
+
         try
         {
             var modListAssembly = BepInExUtil.GetPluginInstance(PluginGuid).GetType().Assembly;
@@ -142,7 +126,7 @@ public class ModListPatch : IModCompatibilityPatch
             if (_coreMyModListBufferField!.GetValue(null) is IDictionary { Count: > 0 })
                 RebuildOutgoingBuffers();
 
-            L.Debug($"Applied patches in {nameof(ModListPatch)}.");
+            CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Applied lobby UI, version transport, and player-status patches.");
         }
         catch (Exception ex)
         {
@@ -213,12 +197,16 @@ public class ModListPatch : IModCompatibilityPatch
         var oldArray = (Array)field.GetValue(null)!;
 
         if (oldArray.Length >= PluginConfig.MaxPlayers)
+        {
+            CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"UI_ModButtons already has {oldArray.Length} slots; configured maximum is {PluginConfig.MaxPlayers}.");
             return; // already big enough (e.g. Apply() ran twice)
+        }
 
         var elementType = field.FieldType.GetElementType()!;
         var newArray = Array.CreateInstance(elementType, PluginConfig.MaxPlayers);
         Array.Copy(oldArray, newArray, oldArray.Length);
         field.SetValue(null, newArray);
+        CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Expanded UI_ModButtons from {oldArray.Length} to {PluginConfig.MaxPlayers} slots.");
     }
 
     // Patched manually since we don't have compile-time references to the third-party types.
@@ -227,6 +215,7 @@ public class ModListPatch : IModCompatibilityPatch
         var original = AccessTools.Method(targetType, methodName) ?? throw new MissingMethodException($"Unable to find {targetType?.FullName}::{methodName}().");
         var transpiler = new HarmonyMethod(AccessTools.Method(typeof(ModListPatch), nameof(HardcodedFour_Transpiler)));
         harmony.Patch(original, transpiler: transpiler);
+        CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Patched {targetType?.FullName}::{methodName}() player loop.");
     }
 
     private static void PatchMethod(Harmony harmony, Type? targetType, string methodName, string patchName, bool prefix = true, Type[]? parameterTypes = null)
@@ -240,6 +229,8 @@ public class ModListPatch : IModCompatibilityPatch
             harmony.Patch(original, prefix: patch);
         else
             harmony.Patch(original, postfix: patch);
+
+        CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Patched {targetType?.FullName}::{methodName}() with {patchName}.");
     }
 
     // ------------------------------------------------------------------------------------------
@@ -280,7 +271,7 @@ public class ModListPatch : IModCompatibilityPatch
         _coreMyModListBufferRawField!.SetValue(null, raw);
         _coreMyModListBufferField!.SetValue(null, buffer);
 
-        L.Debug($"{nameof(ModListPatch)}: appended {parts.Count - guids.Count} version entries to the outgoing mod list.");
+        CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Appended {parts.Count - guids.Count} version entries to the outgoing mod list ({guids.Count} plugin IDs, {parts.Count} total entries).");
     }
 
     [HarmonyWrapSafe]
@@ -319,11 +310,14 @@ public class ModListPatch : IModCompatibilityPatch
             SlotVersions[slot] = versions;
         else
             SlotVersions.Remove(slot);
+
+        CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Processed mod list for slot {slot}: {ModList.Count} entries and {versions.Count} version entries.");
     }
 
     private static void ClearSlot_Postfix(int slot)
     {
         SlotVersions.Remove(slot);
+        CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Cleared cached mod versions for player slot {slot}.");
     }
 
     // ------------------------------------------------------------------------------------------
@@ -441,7 +435,15 @@ public class ModListPatch : IModCompatibilityPatch
             if (bar == null || button == null)
                 continue;
 
-            button.SetText(BuildStatusText(bar));
+            var statusText = BuildStatusText(bar);
+            if (!LastStatusTexts.TryGetValue(i, out var previousStatus)
+                || !string.Equals(previousStatus, statusText, StringComparison.Ordinal))
+            {
+                CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Lobby bar {i} mod status changed from '{previousStatus ?? "unset"}' to '{statusText}'.");
+                LastStatusTexts[i] = statusText;
+            }
+
+            button.SetText(statusText);
         }
     }
 
@@ -514,6 +516,7 @@ public class ModListPatch : IModCompatibilityPatch
 
         var rows = BuildPopupRows(slot, modList);
         var contentItems = BuildPopupContentItems(page, rows);
+        CompatibilityPatchLog.Verbose(nameof(ModListPatch), $"Building mod-list popup for slot {slot}: {rows.Count} mod rows, {contentItems.Count} UI items.");
         var height = Math.Clamp(contentItems.Count * 60f, 300f, 1000f);
 
         window.transform.localScale = bar.m_player.IsLocal ? Vector3.one : new Vector3(1.2f, 1.2f, 1.2f);
